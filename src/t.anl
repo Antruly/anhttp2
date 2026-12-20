@@ -1,9 +1,0 @@
-(anl 1
-  (module anhttp2.t)
-  (fn f (params (value string)) (ret bool) (effects)
-    (return (const bool true)))
-  (fn g (params (value string)) (ret i64) (effects)
-    (if (not (call f value))
-      (do (return (const i64 1))) (do))
-    (return (const i64 0)))
-)
