@@ -1,9 +1,6 @@
 (anl 1
   (module anhttp2.bench)
 
-  (import "args.anl" (only get))
-  (import "fs.anl" (only read_file))
-  (import "time.anl" (only monotonic_ns))
   (import "../../src/model.anl"
     (only fv_frame frame_view hpack_result encode_result ser_result feed_result
           hp_status_ok ev_data ev_headers))
@@ -32,10 +29,33 @@
     (let acc (const u64 0))
     (let i (const u64 0))
     (let lim (sub n (band n (const u64 7))))
+    (let slen (str.len s))
+    (let simlim (const u64 0))
+    (if (le off slen)
+      (do
+        (let rems (band (sub slen off) (const u64 18446744073709551584)))
+        (set simlim (if (lt rems lim) rems lim)))
+      (do))
+    (let vacc (simd.splat_u8_32 (const u32 0)))
+    (while (lt i simlim)
+      (do
+        (let v (simd.load_str32_unchecked s (add off i)))
+        (set vacc (simd.xor vacc v))
+        (set i (add i (const u64 32)))))
+    (let j (const u64 0))
+    (while (lt j (const u64 8))
+      (do
+        (let x0 (cast wrap u64 (simd.extract vacc j)))
+        (let x1 (cast wrap u64 (simd.extract vacc (add j (const u64 8)))))
+        (let x2 (cast wrap u64 (simd.extract vacc (add j (const u64 16)))))
+        (let x3 (cast wrap u64 (simd.extract vacc (add j (const u64 24)))))
+        (let bv (bxor (bxor x0 x1) (bxor x2 x3)))
+        (set acc (bor acc (shl bv (shl j (const u64 3)))))
+        (set j (add j (const u64 1)))))
     (while (lt i lim)
       (do
-        (let v (cast wrap u64 (str.load_u64_le s (add off i))))
-        (set acc (bxor acc v))
+        (let v8 (cast wrap u64 (str.load_u64_le s (add off i))))
+        (set acc (bxor acc v8))
         (set i (add i (const u64 8)))))
     (while (lt i n)
       (do
@@ -369,8 +389,8 @@
     (params)
     (ret u32)
     (effects io alloc)
-    (let path (call get (const u64 0)))
-    (let data (call read_file path))
+    (let path (args.get (const u64 0)))
+    (let data (file.read_all path))
     (let count (call rd32 data (const u64 0)))
     (let pos (const u64 4))
     (let idx (const u64 0))
