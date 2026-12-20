@@ -1,0 +1,830 @@
+(anl 1
+  (module anhttp2.hpack)
+
+  (import "model.anl"
+    (only hp_status_ok hp_status_error
+          hp_err_none hp_err_integer hp_err_index hp_err_string
+          hp_err_huffman hp_err_table_update hp_err_list_size
+          hpack_result int_result str_result step_result encode_result
+          handle_to_lo handle_to_hi handle_from))
+  (import "tables.anl" (only static_data static_meta))
+  (import "huffman.anl"
+    (only huffman_encoded_len huffman_encode_append
+          huffman_decode_append))
+
+  ;; ------------------------------------------------------------------
+  ;; State layout (std.vec u32 handle)
+  ;;
+  ;; Decoder and encoder share the dynamic table representation:
+  ;;   0  table_size_limit (decoder: SETTINGS allowed max)
+  ;;   1  current_table_size
+  ;;   2  dynamic entry count
+  ;;   3  dynamic table bytes used
+  ;;   4  decoder: max header list size; encoder: pending update flag
+  ;;   5  decoder: seen header byte; encoder: pending minimum size
+  ;;   6  decoder: current list bytes; encoder: pending final size
+  ;;   7  reserved
+  ;;   16.. dynamic entries, 8 u32 each:
+  ;;   [name_lo, name_hi, val_lo, val_hi, name_len, val_len, entry_size, 0]
+  ;; ------------------------------------------------------------------
+
+  ;; ------------------------------------------------------------------
+  ;; Static table
+  ;; ------------------------------------------------------------------
+
+  (fn static_name
+    (inline)
+    (params (idx u64))
+    (ret string)
+    (effects alloc)
+    (let meta (call static_meta))
+    (let data (call static_data))
+    (let off (shl (sub idx (const u64 1)) (const u64 3)))
+    (let packed (cast wrap u64 (str.load_u32_le meta off)))
+    (let noff (band packed (const u64 65535)))
+    (let nlen (band (shr packed (const u64 16)) (const u64 65535)))
+    (return (str.slice data noff nlen)))
+
+  (fn static_value
+    (inline)
+    (params (idx u64))
+    (ret string)
+    (effects alloc)
+    (let meta (call static_meta))
+    (let data (call static_data))
+    (let off (add (shl (sub idx (const u64 1)) (const u64 3)) (const u64 4)))
+    (let packed (cast wrap u64 (str.load_u32_le meta off)))
+    (let voff (band packed (const u64 65535)))
+    (let vlen (band (shr packed (const u64 16)) (const u64 65535)))
+    (return (str.slice data voff vlen)))
+
+  (fn static_lookup_name
+    (doc "Find the first static table index (1..61) whose name equals name; 0 if absent.")
+    (params (name string))
+    (ret u64)
+    (effects alloc)
+    (let i (const u64 1))
+    (while (le i (const u64 61))
+      (do
+        (if (str.eq (call static_name i) name)
+          (do (return i)) (do))
+        (set i (add i (const u64 1)))))
+    (return (const u64 0)))
+
+  (fn static_lookup_exact
+    (doc "Find the static table index whose name and value equal the arguments; 0 if absent.")
+    (params (name string) (value string))
+    (ret u64)
+    (effects alloc)
+    (let i (const u64 1))
+    (while (le i (const u64 61))
+      (do
+        (if (and (str.eq (call static_name i) name)
+                 (str.eq (call static_value i) value))
+          (do (return i)) (do))
+        (set i (add i (const u64 1)))))
+    (return (const u64 0)))
+
+  ;; ------------------------------------------------------------------
+  ;; Dynamic table helpers
+  ;; ------------------------------------------------------------------
+
+  (fn dyn_count
+    (inline)
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 h (const u64 2) (const u32 0)))))
+
+  (fn dyn_bytes
+    (inline)
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 h (const u64 3) (const u32 0)))))
+
+  (fn dyn_limit
+    (inline)
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 h (const u64 1) (const u32 0)))))
+
+  (fn dyn_unpin_entry
+    (params (h i64) (pos u64))
+    (ret unit)
+    (effects alloc)
+    (let lo0 (vec.get_u32 h pos (const u32 0)))
+    (let hi0 (vec.get_u32 h (add pos (const u64 1)) (const u32 0)))
+    (str.unpin (call handle_from lo0 hi0))
+    (let lo1 (vec.get_u32 h (add pos (const u64 2)) (const u32 0)))
+    (let hi1 (vec.get_u32 h (add pos (const u64 3)) (const u32 0)))
+    (str.unpin (call handle_from lo1 hi1))
+    (return (const unit)))
+
+  (fn dyn_clear
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let n (call dyn_count h))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (call dyn_unpin_entry h (add (const u64 16) (shl i (const u64 3))))
+        (set i (add i (const u64 1)))))
+    (let r1 (vec.set_u32 h (const u64 2) (const u32 0)))
+    (let r2 (vec.set_u32 h (const u64 3) (const u32 0)))
+    (let r3 (vec.set_len_u32 h (const u64 16)))
+    (drop r1) (drop r2) (drop r3)
+    (return (const unit)))
+
+  (fn dyn_evict_one
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let n (call dyn_count h))
+    (if (eq n (const u64 0)) (do (return (const unit))) (do))
+    (let esize (cast wrap u64 (vec.get_u32 h (add (const u64 16) (const u64 6)) (const u32 0))))
+    (call dyn_unpin_entry h (const u64 16))
+    (let rem (sub n (const u64 1)))
+    (if (gt rem (const u64 0))
+      (do
+        (let copied (vec.copy_within_u32 h (const u64 16) (const u64 24) (shl rem (const u64 3))))
+        (drop copied))
+      (do))
+    (let newlen (add (const u64 16) (shl rem (const u64 3))))
+    (let trunc (vec.set_len_u32 h newlen))
+    (drop trunc)
+    (let r1 (vec.set_u32 h (const u64 2) (cast wrap u32 rem)))
+    (let used (sub (call dyn_bytes h) esize))
+    (let r2 (vec.set_u32 h (const u64 3) (cast wrap u32 used)))
+    (drop r1) (drop r2)
+    (return (const unit)))
+
+  (fn dyn_evict_to_fit
+    (params (h i64) (size u64))
+    (ret unit)
+    (effects alloc)
+    (let limit (call dyn_limit h))
+    (if (gt size limit)
+      (do (call dyn_clear h) (return (const unit))) (do))
+    (while (gt (add (call dyn_bytes h) size) limit)
+      (do (call dyn_evict_one h)))
+    (return (const unit)))
+
+  (fn dyn_append_entry
+    (params (h i64) (name string) (value string))
+    (ret unit)
+    (effects alloc)
+    (let nl (str.len name))
+    (let vl (str.len value))
+    (let sz (add (add nl vl) (const u64 32)))
+    (let limit (call dyn_limit h))
+    (if (gt sz limit)
+      (do (call dyn_clear h) (return (const unit))) (do))
+    (call dyn_evict_to_fit h sz)
+    (let pn (str.pin name))
+    (let pv (str.pin value))
+    (let c0 (call dyn_count h))
+    (let base (add (const u64 16) (shl c0 (const u64 3))))
+    (let p1 (vec.push_u32 h (call handle_to_lo pn)))
+    (let p2 (vec.push_u32 h (call handle_to_hi pn)))
+    (let p3 (vec.push_u32 h (call handle_to_lo pv)))
+    (let p4 (vec.push_u32 h (call handle_to_hi pv)))
+    (let p5 (vec.push_u32 h (cast wrap u32 nl)))
+    (let p6 (vec.push_u32 h (cast wrap u32 vl)))
+    (let p7 (vec.push_u32 h (cast wrap u32 sz)))
+    (let p8 (vec.push_u32 h (const u32 0)))
+    ;; The pushes above append exactly at base; sanity is guaranteed by layout.
+    (drop p1) (drop p2) (drop p3) (drop p4) (drop p5) (drop p6) (drop p7) (drop p8) (drop base)
+    (let r1 (vec.set_u32 h (const u64 2) (cast wrap u32 (add c0 (const u64 1)))))
+    (let r2 (vec.set_u32 h (const u64 3) (cast wrap u32 (add (call dyn_bytes h) sz))))
+    (drop r1) (drop r2)
+    (return (const unit)))
+
+  (fn dyn_name_by_ord
+    (doc "Name of the ordinal dynamic entry (0 = newest).")
+    (params (h i64) (ord u64))
+    (ret string)
+    (effects alloc)
+    (let cnt (call dyn_count h))
+    (let pos (add (const u64 16) (shl (sub (sub cnt (const u64 1)) ord) (const u64 3))))
+    (let lo (vec.get_u32 h pos (const u32 0)))
+    (let hi (vec.get_u32 h (add pos (const u64 1)) (const u32 0)))
+    (return (str.pinned (call handle_from lo hi))))
+
+  (fn dyn_value_by_ord
+    (params (h i64) (ord u64))
+    (ret string)
+    (effects alloc)
+    (let cnt (call dyn_count h))
+    (let pos (add (const u64 16) (shl (sub (sub cnt (const u64 1)) ord) (const u64 3))))
+    (let lo (vec.get_u32 h (add pos (const u64 2)) (const u32 0)))
+    (let hi (vec.get_u32 h (add pos (const u64 3)) (const u32 0)))
+    (return (str.pinned (call handle_from lo hi))))
+
+  (fn hp_index_valid
+    (inline)
+    (params (h i64) (index u64))
+    (ret bool)
+    (effects alloc)
+    (if (eq index (const u64 0)) (do (return (const bool false))) (do))
+    (if (le index (const u64 61)) (do (return (const bool true))) (do))
+    (return (lt (sub index (const u64 62)) (call dyn_count h))))
+
+  (fn hp_index_name
+    (params (h i64) (index u64))
+    (ret string)
+    (effects alloc)
+    (if (le index (const u64 61))
+      (do (return (call static_name index))) (do))
+    (return (call dyn_name_by_ord h (sub index (const u64 62)))))
+
+  (fn hp_index_value
+    (params (h i64) (index u64))
+    (ret string)
+    (effects alloc)
+    (if (le index (const u64 61))
+      (do (return (call static_value index))) (do))
+    (return (call dyn_value_by_ord h (sub index (const u64 62)))))
+
+  (fn hp_alloc_state
+    (params (max_table u64))
+    (ret i64)
+    (effects alloc)
+    (let h (vec.new_u32 (const u64 64)))
+    (let r (vec.reserve_u32 h (const u64 64)))
+    (drop r)
+    (let sl (vec.set_len_u32 h (const u64 16)))
+    (drop sl)
+    (let mt (if (gt max_table (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_table)))
+    (let s0 (vec.set_u32 h (const u64 0) mt))
+    (let s1 (vec.set_u32 h (const u64 1) mt))
+    (let s2 (vec.set_u32 h (const u64 2) (const u32 0)))
+    (let s3 (vec.set_u32 h (const u64 3) (const u32 0)))
+    (let s4 (vec.set_u32 h (const u64 4) (const u32 4294967295)))
+    (let s5 (vec.set_u32 h (const u64 5) (const u32 0)))
+    (let s6 (vec.set_u32 h (const u64 6) (const u32 0)))
+    (let s7 (vec.set_u32 h (const u64 7) (const u32 0)))
+    (drop s0) (drop s1) (drop s2) (drop s3) (drop s4) (drop s5) (drop s6) (drop s7)
+    (return h))
+
+  (fn hpack_dec_new
+    (doc "Create an HPACK decoder with the given maximum dynamic table size.")
+    (params (max_table_size u64))
+    (ret i64)
+    (effects alloc)
+    (return (call hp_alloc_state max_table_size)))
+
+  (fn hpack_dec_free
+    (doc "Free an HPACK decoder and unpin its dynamic entries.")
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (call dyn_clear h)
+    (vec.free_u32 h)
+    (return (const unit)))
+
+  (fn hpack_dec_set_max_table_size
+    (doc "Apply a decoder-side SETTINGS_HEADER_TABLE_SIZE limit; evicts entries above it.")
+    (params (h i64) (max_size u64))
+    (ret unit)
+    (effects alloc)
+    (let mt (if (gt max_size (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_size)))
+    (let r0 (vec.set_u32 h (const u64 0) mt))
+    (let cur (cast wrap u64 (vec.get_u32 h (const u64 1) (const u32 0))))
+    (let newcur (if (gt cur max_size) max_size cur))
+    (let r1 (vec.set_u32 h (const u64 1) (cast wrap u32 newcur)))
+    (drop r0) (drop r1)
+    (call dyn_evict_to_fit h (const u64 0))
+    (return (const unit)))
+
+  (fn hpack_dec_set_max_header_list_size
+    (params (h i64) (max_size u64))
+    (ret unit)
+    (effects alloc)
+    (let mt (if (gt max_size (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_size)))
+    (let r (vec.set_u32 h (const u64 4) mt))
+    (drop r)
+    (return (const unit)))
+
+  ;; ------------------------------------------------------------------
+  ;; HPACK integer / string decoding
+  ;; ------------------------------------------------------------------
+
+  (fn hp_decode_int
+    (params (block string) (pos u64) (end u64) (prefix_bits u64))
+    (ret int_result)
+    (effects alloc)
+    (if (ge pos end)
+      (do
+        (return (make int_result
+                  (field status (call hp_status_error))
+                  (field err (call hp_err_integer))
+                  (field value (const u64 0))
+                  (field pos pos)))) (do))
+    (let mask (sub (shl (const u64 1) prefix_bits) (const u64 1)))
+    (let first (cast wrap u64 (str.byte_at block pos)))
+    (let val (band first mask))
+    (let p (add pos (const u64 1)))
+    (if (lt val mask)
+      (do
+        (return (make int_result
+                  (field status (call hp_status_ok))
+                  (field err (call hp_err_none))
+                  (field value val)
+                  (field pos p)))) (do))
+    (let shift (const u64 0))
+    (let done (const bool false))
+    (let bad (const bool false))
+    (while (and (not done) (not bad))
+      (do
+        (if (ge p end)
+          (do (set bad (const bool true)))
+          (do
+            (let b (cast wrap u64 (str.byte_at block p)))
+            (set p (add p (const u64 1)))
+            (let part (band b (const u64 127)))
+            (if (gt shift (const u64 35))
+              (do (set bad (const bool true)))
+              (do
+                (set val (add val (shl part shift)))
+                (if (gt val (const u64 4294967295))
+                  (do (set bad (const bool true)))
+                  (do))
+                (if (eq (band b (const u64 128)) (const u64 0))
+                  (do (set done (const bool true)))
+                  (do (set shift (add shift (const u64 7)))))))))))
+    (if bad
+      (do
+        (return (make int_result
+                  (field status (call hp_status_error))
+                  (field err (call hp_err_integer))
+                  (field value (const u64 0))
+                  (field pos p)))) (do))
+    (return (make int_result
+              (field status (call hp_status_ok))
+              (field err (call hp_err_none))
+              (field value val)
+              (field pos p))))
+
+  (fn hp_decode_string
+    (params (block string) (pos u64) (end u64))
+    (ret str_result)
+    (effects alloc)
+    (let empty "")
+    (if (ge pos end)
+      (do
+        (return (make str_result
+                  (field status (call hp_status_error))
+                  (field err (call hp_err_string))
+                  (field data empty)
+                  (field pos pos)))) (do))
+    (let first (cast wrap u64 (str.byte_at block pos)))
+    (let is_huff (ne (band first (const u64 128)) (const u64 0)))
+    (let ir (call hp_decode_int block pos end (const u64 7)))
+    (let ist (get ir status))
+    (let ier (get ir err))
+    (let slen (get ir value))
+    (let p (get ir pos))
+    (drop ir)
+    (if (eq ist (call hp_status_error))
+      (do
+        (return (make str_result
+                  (field status (call hp_status_error))
+                  (field err ier)
+                  (field data empty)
+                  (field pos pos)))) (do))
+    (if (gt slen (sub end p))
+      (do
+        (return (make str_result
+                  (field status (call hp_status_error))
+                  (field err (call hp_err_string))
+                  (field data empty)
+                  (field pos pos)))) (do))
+    (if (not is_huff)
+      (do
+        (return (make str_result
+                  (field status (call hp_status_ok))
+                  (field err (call hp_err_none))
+                  (field data (str.slice block p slen))
+                  (field pos (add p slen))))) (do))
+    (let hb (bytes.new (add (mul slen (const u64 2)) (const u64 1))))
+    (let dok (call huffman_decode_append hb block p slen))
+    (if (not dok)
+      (do
+        (bytes.free hb)
+        (return (make str_result
+                  (field status (call hp_status_error))
+                  (field err (call hp_err_huffman))
+                  (field data empty)
+                  (field pos pos)))) (do))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return (make str_result
+              (field status (call hp_status_ok))
+              (field err (call hp_err_none))
+              (field data out)
+              (field pos (add p slen)))))
+
+  ;; ------------------------------------------------------------------
+  ;; Header list output
+  ;; ------------------------------------------------------------------
+
+  (fn hp_add_out
+    (params (h i64) (hb i64) (spans i64) (name string) (value string))
+    (ret i64)
+    (effects alloc)
+    (let nl (str.len name))
+    (let vl (str.len value))
+    (let fieldlen (add (add nl vl) (const u64 32)))
+    (let acc (cast wrap u64 (vec.get_u32 h (const u64 6) (const u32 0))))
+    (let maxlist (cast wrap u64 (vec.get_u32 h (const u64 4) (const u32 0))))
+    (let nacc (add acc fieldlen))
+    (if (gt nacc maxlist)
+      (do (return (call hp_err_list_size))) (do))
+    (let noff (bytes.len hb))
+    (let a1 (bytes.append_str hb name))
+    (let voff (bytes.len hb))
+    (let a2 (bytes.append_str hb value))
+    (let p1 (vec.push_u32 spans (cast wrap u32 noff)))
+    (let p2 (vec.push_u32 spans (cast wrap u32 nl)))
+    (let p3 (vec.push_u32 spans (cast wrap u32 voff)))
+    (let p4 (vec.push_u32 spans (cast wrap u32 vl)))
+    (let r6 (vec.set_u32 h (const u64 6) (cast wrap u32 nacc)))
+    (drop a1) (drop a2) (drop p1) (drop p2) (drop p3) (drop p4) (drop r6)
+    (return (call hp_err_none)))
+
+  ;; ------------------------------------------------------------------
+  ;; Representation decoding
+  ;; ------------------------------------------------------------------
+
+  (fn hp_decode_indexed
+    (params (h i64) (block string) (pos u64) (end u64) (hb i64) (spans i64))
+    (ret step_result)
+    (effects alloc)
+    (let ir (call hp_decode_int block pos end (const u64 7)))
+    (let ist (get ir status))
+    (let ier (get ir err))
+    (let idx (get ir value))
+    (let p (get ir pos))
+    (drop ir)
+    (if (eq ist (call hp_status_error))
+      (do (return (make step_result (field status ist) (field err ier) (field pos p)))) (do))
+    (if (not (call hp_index_valid h idx))
+      (do (return (make step_result (field status (call hp_status_error)) (field err (call hp_err_index)) (field pos p)))) (do))
+    (let nm (call hp_index_name h idx))
+    (let vl (call hp_index_value h idx))
+    (let oe (call hp_add_out h hb spans nm vl))
+    (if (ne oe (call hp_err_none))
+      (do (return (make step_result (field status (call hp_status_error)) (field err oe) (field pos p)))) (do))
+    (return (make step_result (field status (call hp_status_ok)) (field err (call hp_err_none)) (field pos p))))
+
+  (fn hp_decode_literal
+    (params (h i64) (block string) (pos u64) (end u64) (hb i64) (spans i64)
+            (prefix_bits u64) (add_table bool))
+    (ret step_result)
+    (effects alloc)
+    (let ir (call hp_decode_int block pos end prefix_bits))
+    (let ist (get ir status))
+    (let ier (get ir err))
+    (let name_idx (get ir value))
+    (let p1 (get ir pos))
+    (drop ir)
+    (if (eq ist (call hp_status_error))
+      (do (return (make step_result (field status ist) (field err ier) (field pos p1)))) (do))
+    (let nm2 (str.slice block pos (const u64 0)))
+    (if (eq name_idx (const u64 0))
+      (do
+        (let sr (call hp_decode_string block p1 end))
+        (let sst (get sr status))
+        (let serr (get sr err))
+        (let sdata (get sr data))
+        (let sp (get sr pos))
+        (drop sr)
+        (if (eq sst (call hp_status_error))
+          (do (return (make step_result (field status sst) (field err serr) (field pos sp)))) (do))
+        (set nm2 sdata)
+        (set p1 sp))
+      (do
+        (if (not (call hp_index_valid h name_idx))
+          (do (return (make step_result (field status (call hp_status_error)) (field err (call hp_err_index)) (field pos p1)))) (do))
+        (set nm2 (call hp_index_name h name_idx))))
+    (let vr (call hp_decode_string block p1 end))
+    (let vst (get vr status))
+    (let verr (get vr err))
+    (let vdata (get vr data))
+    (let p2 (get vr pos))
+    (drop vr)
+    (if (eq vst (call hp_status_error))
+      (do (return (make step_result (field status vst) (field err verr) (field pos p2)))) (do))
+    (if add_table (do (call dyn_append_entry h nm2 vdata)) (do))
+    (let oe (call hp_add_out h hb spans nm2 vdata))
+    (if (ne oe (call hp_err_none))
+      (do (return (make step_result (field status (call hp_status_error)) (field err oe) (field pos p2)))) (do))
+    (return (make step_result (field status (call hp_status_ok)) (field err (call hp_err_none)) (field pos p2))))
+
+  (fn hp_decode_update
+    (params (h i64) (block string) (pos u64) (end u64))
+    (ret step_result)
+    (effects alloc)
+    (let seen (vec.get_u32 h (const u64 5) (const u32 0)))
+    (if (ne seen (const u32 0))
+      (do (return (make step_result (field status (call hp_status_error)) (field err (call hp_err_table_update)) (field pos pos)))) (do))
+    (let ir (call hp_decode_int block pos end (const u64 5)))
+    (let ist (get ir status))
+    (let ier (get ir err))
+    (let nsz (get ir value))
+    (let p (get ir pos))
+    (drop ir)
+    (if (eq ist (call hp_status_error))
+      (do (return (make step_result (field status ist) (field err ier) (field pos p)))) (do))
+    (let allowed (cast wrap u64 (vec.get_u32 h (const u64 0) (const u32 0))))
+    (if (gt nsz allowed)
+      (do (return (make step_result (field status (call hp_status_error)) (field err (call hp_err_table_update)) (field pos p)))) (do))
+    (let rsize (vec.set_u32 h (const u64 1) (cast wrap u32 nsz)))
+    (drop rsize)
+    (call dyn_evict_to_fit h (const u64 0))
+    (return (make step_result (field status (call hp_status_ok)) (field err (call hp_err_none)) (field pos p))))
+
+  (fn hp_decode_repr
+    (params (h i64) (block string) (pos u64) (end u64) (hb i64) (spans i64))
+    (ret step_result)
+    (effects alloc)
+    (if (ge pos end)
+      (do (return (make step_result (field status (call hp_status_ok)) (field err (call hp_err_none)) (field pos pos)))) (do))
+    (let b (cast wrap u64 (str.byte_at block pos)))
+    (if (ne (band b (const u64 128)) (const u64 0))
+      (do
+        (return (call hp_decode_indexed h block pos end hb spans))) (do))
+    (if (ne (band b (const u64 64)) (const u64 0))
+      (do
+        (let sr (call hp_decode_literal h block pos end hb spans (const u64 6) (const bool true)))
+        (let r0 (vec.set_u32 h (const u64 5) (const u32 1)))
+        (drop r0)
+        (return sr)) (do))
+    (if (ne (band b (const u64 32)) (const u64 0))
+      (do
+        (return (call hp_decode_update h block pos end))) (do))
+    (if (ne (band b (const u64 16)) (const u64 0))
+      (do
+        (let sr2 (call hp_decode_literal h block pos end hb spans (const u64 4) (const bool false)))
+        (let r1 (vec.set_u32 h (const u64 5) (const u32 1)))
+        (drop r1)
+        (return sr2)) (do))
+    (let sr3 (call hp_decode_literal h block pos end hb spans (const u64 4) (const bool false)))
+    (let r2 (vec.set_u32 h (const u64 5) (const u32 1)))
+    (drop r2)
+    (return sr3))
+
+  (fn hpack_dec_decode
+    (doc "Decode one header block into hdrs (4 u32 spans per header) and return the header byte pool.")
+    (params (h i64) (block string) (off u64) (len u64) (hdrs i64))
+    (ret hpack_result)
+    (effects alloc)
+    (let empty "")
+    (vec.clear_u32 hdrs)
+    (let r_seen (vec.set_u32 h (const u64 5) (const u32 0)))
+    (let r_acc (vec.set_u32 h (const u64 6) (const u32 0)))
+    (drop r_seen) (drop r_acc)
+    (let total (str.len block))
+    (let start (if (gt off total) total off))
+    (let end (if (gt len (sub total start)) total (add start len)))
+    (let hb (bytes.new (add (sub end start) (const u64 16))))
+    (let pos start)
+    (let err (call hp_err_none))
+    (let done (const bool false))
+    (while (and (not done) (lt pos end))
+      (do
+        (let sr (call hp_decode_repr h block pos end hb hdrs))
+        (let st (get sr status))
+        (let er (get sr err))
+        (let np (get sr pos))
+        (drop sr)
+        (if (eq st (call hp_status_error))
+          (do
+            (set err er)
+            (set done (const bool true)))
+          (do
+            (if (le np pos)
+              (do
+                (set err (call hp_err_integer))
+                (set done (const bool true)))
+              (do (set pos np)))))))
+    (if (ne err (call hp_err_none))
+      (do
+        (bytes.free hb)
+        (vec.clear_u32 hdrs)
+        (return (make hpack_result
+                  (field status (call hp_status_error))
+                  (field err err)
+                  (field body empty)
+                  (field hdr_count (const u64 0))))) (do))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return (make hpack_result
+              (field status (call hp_status_ok))
+              (field err (call hp_err_none))
+              (field body out)
+              (field hdr_count (shr (vec.len_u32 hdrs) (const u64 2))))))
+
+  ;; ------------------------------------------------------------------
+  ;; HPACK encoder
+  ;; ------------------------------------------------------------------
+
+  (fn hpack_enc_new
+    (doc "Create an HPACK encoder with the given maximum dynamic table size.")
+    (params (max_table_size u64))
+    (ret i64)
+    (effects alloc)
+    (let h (vec.new_u32 (const u64 64)))
+    (let r (vec.reserve_u32 h (const u64 64)))
+    (drop r)
+    (let sl (vec.set_len_u32 h (const u64 16)))
+    (drop sl)
+    (let mt (if (gt max_table_size (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_table_size)))
+    (let s0 (vec.set_u32 h (const u64 0) mt))
+    (let s1 (vec.set_u32 h (const u64 1) mt))
+    (let s2 (vec.set_u32 h (const u64 2) (const u32 0)))
+    (let s3 (vec.set_u32 h (const u64 3) (const u32 0)))
+    (let s4 (vec.set_u32 h (const u64 4) (const u32 0)))
+    (let s5 (vec.set_u32 h (const u64 5) (const u32 0)))
+    (let s6 (vec.set_u32 h (const u64 6) (const u32 0)))
+    (let s7 (vec.set_u32 h (const u64 7) (const u32 0)))
+    (drop s0) (drop s1) (drop s2) (drop s3) (drop s4) (drop s5) (drop s6) (drop s7)
+    (if (ne mt (const u32 4096))
+      (do
+        (let p1 (vec.set_u32 h (const u64 4) (const u32 1)))
+        (let p2 (vec.set_u32 h (const u64 5) mt))
+        (let p3 (vec.set_u32 h (const u64 6) mt))
+        (drop p1) (drop p2) (drop p3))
+      (do))
+    (return h))
+
+  (fn hpack_enc_free
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (call dyn_clear h)
+    (vec.free_u32 h)
+    (return (const unit)))
+
+  (fn hpack_enc_set_table_size
+    (doc "Change the encoder dynamic table limit; the next block starts with the required size update(s).")
+    (params (h i64) (max_size u64))
+    (ret unit)
+    (effects alloc)
+    (let mt (if (gt max_size (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_size)))
+    (let flag (vec.get_u32 h (const u64 4) (const u32 0)))
+    (let oldmin (vec.get_u32 h (const u64 5) (const u32 0)))
+    (let newmin (if (eq flag (const u32 0)) mt (if (lt mt oldmin) mt oldmin)))
+    (let r0 (vec.set_u32 h (const u64 0) mt))
+    (let r1 (vec.set_u32 h (const u64 1) mt))
+    (let r4 (vec.set_u32 h (const u64 4) (const u32 1)))
+    (let r5 (vec.set_u32 h (const u64 5) newmin))
+    (let r6 (vec.set_u32 h (const u64 6) mt))
+    (drop r0) (drop r1) (drop r4) (drop r5) (drop r6)
+    (call dyn_evict_to_fit h (const u64 0))
+    (return (const unit)))
+
+  (fn hp_enc_int_append
+    (params (hb i64) (val u64) (prefix_bits u64) (mask u32))
+    (ret unit)
+    (effects alloc)
+    (let maxv (sub (shl (const u64 1) prefix_bits) (const u64 1)))
+    (if (lt val maxv)
+      (do
+        (let first (bor (cast wrap u64 mask) val))
+        (let a0 (bytes.append_u8 hb (cast wrap u32 first)))
+        (drop a0))
+      (do
+        (let first2 (bor (cast wrap u64 mask) maxv))
+        (let a1 (bytes.append_u8 hb (cast wrap u32 first2)))
+        (drop a1)
+        (let v (sub val maxv))
+        (while (ge v (const u64 128))
+          (do
+            (let b (bor (band v (const u64 127)) (const u64 128)))
+            (let a2 (bytes.append_u8 hb (cast wrap u32 b)))
+            (drop a2)
+            (set v (shr v (const u64 7)))))
+        (let a3 (bytes.append_u8 hb (cast wrap u32 v)))
+        (drop a3)))
+    (return (const unit)))
+
+  (fn hp_enc_string_append
+    (params (hb i64) (s string))
+    (ret unit)
+    (effects alloc)
+    (let n (str.len s))
+    (let hl (call huffman_encoded_len s (const u64 0) n))
+    (if (lt hl n)
+      (do
+        (call hp_enc_int_append hb hl (const u64 7) (const u32 128))
+        (let hok (call huffman_encode_append hb s (const u64 0) n))
+        (drop hok))
+      (do
+        (call hp_enc_int_append hb n (const u64 7) (const u32 0))
+        (let a (bytes.append_str hb s))
+        (drop a)))
+    (return (const unit)))
+
+  (fn hp_enc_find_exact
+    (params (h i64) (name string) (value string))
+    (ret u64)
+    (effects alloc)
+    (let cnt (call dyn_count h))
+    (let ord (const u64 0))
+    (while (lt ord cnt)
+      (do
+        (let nm (call dyn_name_by_ord h ord))
+        (if (str.eq nm name)
+          (do
+            (let vl (call dyn_value_by_ord h ord))
+            (if (str.eq vl value)
+              (do (return (add (const u64 62) ord))) (do)))
+          (do))
+        (set ord (add ord (const u64 1)))))
+    (return (const u64 0)))
+
+  (fn hp_enc_find_name
+    (params (h i64) (name string))
+    (ret u64)
+    (effects alloc)
+    (let cnt (call dyn_count h))
+    (let ord (const u64 0))
+    (while (lt ord cnt)
+      (do
+        (let nm (call dyn_name_by_ord h ord))
+        (if (str.eq nm name)
+          (do (return (add (const u64 62) ord))) (do))
+        (set ord (add ord (const u64 1)))))
+    (return (const u64 0)))
+
+  (fn hpack_enc_encode
+    (doc "Encode the header list body+spans into one HPACK block.")
+    (params (h i64) (body string) (spans i64))
+    (ret encode_result)
+    (effects alloc)
+    (let hb (bytes.new (const u64 128)))
+    ;; Pending dynamic table size updates.
+    (let pf (vec.get_u32 h (const u64 4) (const u32 0)))
+    (if (ne pf (const u32 0))
+      (do
+        (let pmin (cast wrap u64 (vec.get_u32 h (const u64 5) (const u32 0))))
+        (let pfin (cast wrap u64 (vec.get_u32 h (const u64 6) (const u32 0))))
+        (if (lt pmin pfin)
+          (do
+            (call hp_enc_int_append hb pmin (const u64 5) (const u32 32))
+            (call hp_enc_int_append hb pfin (const u64 5) (const u32 32)))
+          (do (call hp_enc_int_append hb pfin (const u64 5) (const u32 32))))
+        (let pr (vec.set_u32 h (const u64 4) (const u32 0)))
+        (drop pr))
+      (do))
+    (let hn (shr (vec.len_u32 spans) (const u64 2)))
+    (let i (const u64 0))
+    (while (lt i hn)
+      (do
+        (let base (shl i (const u64 2)))
+        (let noff (cast wrap u64 (vec.get_u32 spans base (const u32 0))))
+        (let nlen (cast wrap u64 (vec.get_u32 spans (add base (const u64 1)) (const u32 0))))
+        (let voff (cast wrap u64 (vec.get_u32 spans (add base (const u64 2)) (const u32 0))))
+        (let vlen (cast wrap u64 (vec.get_u32 spans (add base (const u64 3)) (const u32 0))))
+        (let nm (str.slice body noff nlen))
+        (let vl (str.slice body voff vlen))
+        (let sidx (call static_lookup_exact nm vl))
+        (let didx (const u64 0))
+        (if (eq sidx (const u64 0))
+          (do (set didx (call hp_enc_find_exact h nm vl))) (do))
+        (if (ne sidx (const u64 0))
+          (do
+            (call hp_enc_int_append hb sidx (const u64 7) (const u32 128)))
+          (do
+            (if (ne didx (const u64 0))
+              (do
+                (call hp_enc_int_append hb didx (const u64 7) (const u32 128)))
+              (do
+                (let nsidx (call static_lookup_name nm))
+                (let ndidx (const u64 0))
+                (if (eq nsidx (const u64 0))
+                  (do (set ndidx (call hp_enc_find_name h nm))) (do))
+                (let name_idx (if (ne nsidx (const u64 0)) nsidx ndidx))
+                (let limit (call dyn_limit h))
+                (let entry_size (add (add nlen vlen) (const u64 32)))
+                (let can_index (le entry_size limit))
+                (if can_index
+                  (do (call hp_enc_int_append hb name_idx (const u64 6) (const u32 64)))
+                  (do (call hp_enc_int_append hb name_idx (const u64 4) (const u32 0))))
+                (if (eq name_idx (const u64 0))
+                  (do (call hp_enc_string_append hb nm)) (do))
+                (call hp_enc_string_append hb vl)
+                (if can_index
+                  (do (call dyn_append_entry h nm vl)) (do))))))
+        (set i (add i (const u64 1)))))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return (make encode_result
+              (field ok (const bool true))
+              (field data out)
+              (field err (call hp_err_none)))))
+)

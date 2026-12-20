@@ -1,0 +1,318 @@
+(anl 1
+  (module anhttp2.model)
+
+  ;; ------------------------------------------------------------------
+  ;; HTTP/2 protocol constants (RFC 9113)
+  ;; ------------------------------------------------------------------
+
+  (fn conn_preface (params) (ret string) (effects)
+    (return "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+
+  ;; frame types
+  (fn ft_data (params) (ret u64) (effects) (return (const u64 0)))
+  (fn ft_headers (params) (ret u64) (effects) (return (const u64 1)))
+  (fn ft_priority (params) (ret u64) (effects) (return (const u64 2)))
+  (fn ft_rst_stream (params) (ret u64) (effects) (return (const u64 3)))
+  (fn ft_settings (params) (ret u64) (effects) (return (const u64 4)))
+  (fn ft_push_promise (params) (ret u64) (effects) (return (const u64 5)))
+  (fn ft_ping (params) (ret u64) (effects) (return (const u64 6)))
+  (fn ft_goaway (params) (ret u64) (effects) (return (const u64 7)))
+  (fn ft_window_update (params) (ret u64) (effects) (return (const u64 8)))
+  (fn ft_continuation (params) (ret u64) (effects) (return (const u64 9)))
+
+  ;; flags (shared bit positions)
+  (fn flag_end_stream (params) (ret u64) (effects) (return (const u64 1)))
+  (fn flag_ack (params) (ret u64) (effects) (return (const u64 1)))
+  (fn flag_end_headers (params) (ret u64) (effects) (return (const u64 4)))
+  (fn flag_padded (params) (ret u64) (effects) (return (const u64 8)))
+  (fn flag_priority (params) (ret u64) (effects) (return (const u64 32)))
+
+  ;; error codes
+  (fn err_no_error (params) (ret u64) (effects) (return (const u64 0)))
+  (fn err_protocol (params) (ret u64) (effects) (return (const u64 1)))
+  (fn err_internal (params) (ret u64) (effects) (return (const u64 2)))
+  (fn err_flow_control (params) (ret u64) (effects) (return (const u64 3)))
+  (fn err_settings_timeout (params) (ret u64) (effects) (return (const u64 4)))
+  (fn err_stream_closed (params) (ret u64) (effects) (return (const u64 5)))
+  (fn err_frame_size (params) (ret u64) (effects) (return (const u64 6)))
+  (fn err_refused_stream (params) (ret u64) (effects) (return (const u64 7)))
+  (fn err_cancel (params) (ret u64) (effects) (return (const u64 8)))
+  (fn err_compression (params) (ret u64) (effects) (return (const u64 9)))
+  (fn err_connect (params) (ret u64) (effects) (return (const u64 10)))
+  (fn err_enhance_your_calm (params) (ret u64) (effects) (return (const u64 11)))
+  (fn err_inadequate_security (params) (ret u64) (effects) (return (const u64 12)))
+  (fn err_http_1_1_required (params) (ret u64) (effects) (return (const u64 13)))
+
+  ;; settings identifiers
+  (fn set_header_table_size (params) (ret u64) (effects) (return (const u64 1)))
+  (fn set_enable_push (params) (ret u64) (effects) (return (const u64 2)))
+  (fn set_max_concurrent_streams (params) (ret u64) (effects) (return (const u64 3)))
+  (fn set_initial_window_size (params) (ret u64) (effects) (return (const u64 4)))
+  (fn set_max_frame_size (params) (ret u64) (effects) (return (const u64 5)))
+  (fn set_max_header_list_size (params) (ret u64) (effects) (return (const u64 6)))
+  (fn set_enable_connect_protocol (params) (ret u64) (effects) (return (const u64 8)))
+  (fn set_no_rfc7540_priorities (params) (ret u64) (effects) (return (const u64 9)))
+
+  (fn max_window_size (params) (ret u64) (effects) (return (const u64 2147483647)))
+  (fn max_frame_size_min (params) (ret u64) (effects) (return (const u64 16384)))
+  (fn max_frame_size_max (params) (ret u64) (effects) (return (const u64 16777215)))
+
+  ;; frame parse verdicts
+  (fn fv_incomplete (params) (ret i64) (effects) (return (const i64 0)))
+  (fn fv_frame (params) (ret i64) (effects) (return (const i64 1)))
+  (fn fv_conn_error (params) (ret i64) (effects) (return (const i64 2)))
+  (fn fv_stream_error (params) (ret i64) (effects) (return (const i64 3)))
+
+  ;; HPACK decoder result status / errors
+  (fn hp_status_ok (params) (ret i64) (effects) (return (const i64 0)))
+  (fn hp_status_error (params) (ret i64) (effects) (return (const i64 1)))
+  (fn hp_err_none (params) (ret i64) (effects) (return (const i64 0)))
+  (fn hp_err_integer (params) (ret i64) (effects) (return (const i64 1)))
+  (fn hp_err_index (params) (ret i64) (effects) (return (const i64 2)))
+  (fn hp_err_string (params) (ret i64) (effects) (return (const i64 3)))
+  (fn hp_err_huffman (params) (ret i64) (effects) (return (const i64 4)))
+  (fn hp_err_table_update (params) (ret i64) (effects) (return (const i64 5)))
+  (fn hp_err_list_size (params) (ret i64) (effects) (return (const i64 6)))
+  (fn hp_err_semantics (params) (ret i64) (effects) (return (const i64 7)))
+
+  ;; connection feed status
+  (fn feed_ok (params) (ret i64) (effects) (return (const i64 0)))
+  (fn feed_more (params) (ret i64) (effects) (return (const i64 1)))
+  (fn feed_conn_error (params) (ret i64) (effects) (return (const i64 2)))
+
+  ;; connection roles
+  (fn role_client (params) (ret u64) (effects) (return (const u64 0)))
+  (fn role_server (params) (ret u64) (effects) (return (const u64 1)))
+
+  ;; connection event types
+  (fn ev_data (params) (ret i64) (effects) (return (const i64 1)))
+  (fn ev_headers (params) (ret i64) (effects) (return (const i64 2)))
+  (fn ev_priority (params) (ret i64) (effects) (return (const i64 3)))
+  (fn ev_rst_stream (params) (ret i64) (effects) (return (const i64 4)))
+  (fn ev_settings (params) (ret i64) (effects) (return (const i64 5)))
+  (fn ev_push_promise (params) (ret i64) (effects) (return (const i64 6)))
+  (fn ev_ping (params) (ret i64) (effects) (return (const i64 7)))
+  (fn ev_goaway (params) (ret i64) (effects) (return (const i64 8)))
+  (fn ev_window_update (params) (ret i64) (effects) (return (const i64 9)))
+  (fn ev_unknown (params) (ret i64) (effects) (return (const i64 10)))
+  (fn ev_stream_error (params) (ret i64) (effects) (return (const i64 11)))
+
+  ;; stream states (RFC 9113 5.1)
+  (fn st_idle (params) (ret u64) (effects) (return (const u64 0)))
+  (fn st_reserved_local (params) (ret u64) (effects) (return (const u64 1)))
+  (fn st_reserved_remote (params) (ret u64) (effects) (return (const u64 2)))
+  (fn st_open (params) (ret u64) (effects) (return (const u64 3)))
+  (fn st_half_closed_local (params) (ret u64) (effects) (return (const u64 4)))
+  (fn st_half_closed_remote (params) (ret u64) (effects) (return (const u64 5)))
+  (fn st_closed (params) (ret u64) (effects) (return (const u64 6)))
+
+  ;; ------------------------------------------------------------------
+  ;; Result and view types
+  ;; ------------------------------------------------------------------
+
+  (type struct feed_result
+    (field status i64)          ;; feed_ok / feed_more / feed_conn_error
+    (field consumed u64)        ;; bytes consumed from the input buffer
+    (field error_code u64)      ;; HTTP/2 error code on connection error
+    (field stream_id u64))
+
+  (type struct frame_view
+    (field status i64)          ;; fv_*
+    (field need u64)            ;; bytes required from off when incomplete
+    (field err_code u64)
+    (field err_stream u64)
+    (field frame_type u64)
+    (field flags u64)
+    (field stream u64)
+    (field length u64)
+    (field payload_off u64)
+    (field payload_len u64)
+    (field data_off u64)        ;; frame-specific span (data/fragment/debug)
+    (field data_len u64)
+    (field pad_len u64)
+    (field has_priority bool)
+    (field exclusive bool)
+    (field dependency u64)
+    (field weight u64)
+    (field code u64)            ;; RST_STREAM error code
+    (field last_stream u64)     ;; GOAWAY last stream id
+    (field promised u64)        ;; PUSH_PROMISE promised stream id
+    (field opaque u64)          ;; PING 64-bit opaque data
+    (field setting_count u64))
+
+  (type struct hpack_result
+    (field status i64)          ;; hp_status_ok / hp_status_error
+    (field err i64)             ;; hp_err_*
+    (field body string)         ;; decoded header name/value byte pool
+    (field hdr_count u64))      ;; spans are written to the caller's vec
+
+  (type struct ser_result
+    (field ok bool)
+    (field data string)
+    (field err_code u64))
+
+  (type struct buf_result
+    (field ok bool)
+    (field data string))
+
+  (type struct int_result
+    (field status i64)
+    (field err i64)
+    (field value u64)
+    (field pos u64))
+
+  (type struct str_result
+    (field status i64)
+    (field err i64)
+    (field data string)
+    (field pos u64))
+
+  (type struct step_result
+    (field status i64)
+    (field err i64)
+    (field pos u64))
+
+  (type struct encode_result
+    (field ok bool)
+    (field data string)
+    (field err i64))
+
+  (fn udiv
+    (inline)
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects)
+    (return (match (div a b) (ok v) v (err) (const u64 0))))
+
+  (fn urem
+    (inline)
+    (params (a u64) (b u64))
+    (ret u64)
+    (effects)
+    (return (match (rem a b) (ok v) v (err) (const u64 0))))
+
+  ;; ------------------------------------------------------------------
+  ;; Small helpers
+  ;; ------------------------------------------------------------------
+
+  (fn be16
+    (inline)
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (str.byte_at s off)))
+    (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
+    (return (bor (shl a (const u64 8)) b)))
+
+  (fn be24
+    (inline)
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (str.byte_at s off)))
+    (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
+    (let c (cast wrap u64 (str.byte_at s (add off (const u64 2)))))
+    (return (bor (bor (shl a (const u64 16)) (shl b (const u64 8))) c)))
+
+  (fn be32
+    (inline)
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let a (cast wrap u64 (str.byte_at s off)))
+    (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
+    (let c (cast wrap u64 (str.byte_at s (add off (const u64 2)))))
+    (let d (cast wrap u64 (str.byte_at s (add off (const u64 3)))))
+    (return (bor (bor (shl a (const u64 24)) (shl b (const u64 16)))
+                 (bor (shl c (const u64 8)) d))))
+
+  (fn be64
+    (inline)
+    (params (s string) (off u64))
+    (ret u64)
+    (effects)
+    (let hi (call be32 s off))
+    (let lo (call be32 s (add off (const u64 4))))
+    (return (bor (shl hi (const u64 32)) lo)))
+
+  ;; Pack / unpack an i64 handle (used for str.pin ids) into two u32 words.
+  (fn handle_to_lo
+    (inline)
+    (params (h i64))
+    (ret u32)
+    (effects)
+    (return (cast wrap u32 (band (cast wrap u64 h) (const u64 4294967295)))))
+
+  (fn handle_to_hi
+    (inline)
+    (params (h i64))
+    (ret u32)
+    (effects)
+    (return (cast wrap u32 (shr (cast wrap u64 h) (const u64 32)))))
+
+  (fn handle_from
+    (inline)
+    (params (lo u32) (hi u32))
+    (ret i64)
+    (effects)
+    (let a (shl (cast wrap u64 lo) (const u64 32)))
+    (let b (cast wrap u64 hi))
+    (return (cast wrap i64 (bor a b))))
+
+  ;; Header list accessors: spans vec layout is 4 x u32 per header
+  ;; [name_off, name_len, value_off, value_len], offsets into body.
+  (fn hdr_count
+    (inline)
+    (params (spans i64))
+    (ret u64)
+    (effects alloc)
+    (return (shr (vec.len_u32 spans) (const u64 2))))
+
+  (fn hdr_name
+    (inline)
+    (params (body string) (spans i64) (i u64))
+    (ret string)
+    (effects alloc)
+    (let base (shl i (const u64 2)))
+    (let off (cast wrap u64 (vec.get_u32 spans base (const u32 0))))
+    (let len (cast wrap u64 (vec.get_u32 spans (add base (const u64 1)) (const u32 0))))
+    (return (str.slice body off len)))
+
+  (fn hdr_value
+    (inline)
+    (params (body string) (spans i64) (i u64))
+    (ret string)
+    (effects alloc)
+    (let base (shl i (const u64 2)))
+    (let off (cast wrap u64 (vec.get_u32 spans (add base (const u64 2)) (const u32 0))))
+    (let len (cast wrap u64 (vec.get_u32 spans (add base (const u64 3)) (const u32 0))))
+    (return (str.slice body off len)))
+
+  (fn hdr_name_off
+    (inline)
+    (params (spans i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 spans (shl i (const u64 2)) (const u32 0)))))
+
+  (fn hdr_name_len
+    (inline)
+    (params (spans i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 spans (add (shl i (const u64 2)) (const u64 1)) (const u32 0)))))
+
+  (fn hdr_value_off
+    (inline)
+    (params (spans i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 spans (add (shl i (const u64 2)) (const u64 2)) (const u32 0)))))
+
+  (fn hdr_value_len
+    (inline)
+    (params (spans i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 spans (add (shl i (const u64 2)) (const u64 3)) (const u32 0)))))
+)

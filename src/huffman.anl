@@ -1,0 +1,134 @@
+(anl 1
+  (module anhttp2.huffman)
+
+  (import "model.anl" (only buf_result))
+  (import "tables.anl" (only huff_sym huff_len huff_dec))
+
+  ;; RFC 7541 Appendix B Huffman coding.
+  ;;
+  ;; Encoder table: 257 little-endian u32 codes, aligned to bit 31, and a
+  ;; parallel byte length table.  Decoder: nghttp2's 257 x 16 nibble FSA,
+  ;; 4 bytes per transition (fstate u16, flags u8, sym u8).
+
+  (fn huffman_encoded_len
+    (doc "Encoded length in bytes of the Huffman-coded string s[off..off+len].")
+    (params (s string) (off u64) (len u64))
+    (ret u64)
+    (effects)
+    (let lens (call huff_len))
+    (let i (const u64 0))
+    (let bits (const u64 0))
+    (while (lt i len)
+      (do
+        (let b (cast wrap u64 (str.byte_at s (add off i))))
+        (let nb (cast wrap u64 (str.byte_at lens b)))
+        (set bits (add bits nb))
+        (set i (add i (const u64 1)))))
+    (return (shr (add bits (const u64 7)) (const u64 3))))
+
+  (fn huffman_encode_append
+    (doc "Append the Huffman encoding of s[off..off+len] to bytes handle hb.")
+    (params (hb i64) (s string) (off u64) (len u64))
+    (ret bool)
+    (effects alloc)
+    (let sym (call huff_sym))
+    (let lens (call huff_len))
+    (let i (const u64 0))
+    (let bits (const u64 0))
+    (let nbits (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i len))
+      (do
+        (let b (cast wrap u64 (str.byte_at s (add off i))))
+        (let nb (cast wrap u64 (str.byte_at lens b)))
+        (let code (cast wrap u64 (str.load_u32_le sym (shl b (const u64 2)))))
+        ;; Move the MSB-aligned code to the low nb bits.
+        (let lsb (shr code (sub (const u64 32) nb)))
+        (set bits (bor (shl bits nb) lsb))
+        (set nbits (add nbits nb))
+        (while (ge nbits (const u64 8))
+          (do
+            (let shift (sub nbits (const u64 8)))
+            (let byte (band (shr bits shift) (const u64 255)))
+            (set ok (bytes.append_u8 hb (cast wrap u32 byte)))
+            (set nbits shift)))
+        (set i (add i (const u64 1)))))
+    (if (and ok (gt nbits (const u64 0)))
+      (do
+        ;; Padding is the prefix of EOS: all one bits.
+        (let pad (sub (const u64 8) nbits))
+        (let pmask (sub (shl (const u64 1) pad) (const u64 1)))
+        (let tail_byte (bor (shl bits pad) pmask))
+        (set ok (bytes.append_u8 hb (cast wrap u32 tail_byte))))
+      (do))
+    (return ok))
+
+  (fn huffman_encode
+    (doc "Huffman-encode s[off..off+len], returning a new string.")
+    (params (s string) (off u64) (len u64))
+    (ret string)
+    (effects alloc)
+    (let n (call huffman_encoded_len s off len))
+    (let hb (bytes.new (add n (const u64 1))))
+    (let ok (call huffman_encode_append hb s off len))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (if ok (do (return out)) (do (return ""))))
+
+  (fn huffman_decode_append
+    (doc "Huffman-decode s[off..off+len] and append to bytes handle hb; false on invalid code/EOS/padding.")
+    (params (hb i64) (s string) (off u64) (len u64))
+    (ret bool)
+    (effects alloc)
+    (let tbl (call huff_dec))
+    (let state (const u64 0))
+    (let flags (const u64 1))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i len))
+      (do
+        (let c (cast wrap u64 (str.byte_at s (add off i))))
+        (let hi (shr c (const u64 4)))
+        (let lo (band c (const u64 15)))
+        (let idx_hi (add (shl state (const u64 6)) (shl hi (const u64 2))))
+        (let ent_hi (cast wrap u64 (str.load_u32_le tbl idx_hi)))
+        (if (ne (band ent_hi (const u64 65535)) (const u64 256))
+          (do
+            (set state (band ent_hi (const u64 65535)))
+            (set flags (band (shr ent_hi (const u64 16)) (const u64 255)))
+            (if (ne (band flags (const u64 2)) (const u64 0))
+              (do (set ok (bytes.append_u8 hb (cast wrap u32 (shr ent_hi (const u64 24))))))
+              (do)))
+          (do (set ok (const bool false))))
+        (if ok
+          (do
+            (let idx_lo (add (shl state (const u64 6)) (shl lo (const u64 2))))
+            (let ent_lo (cast wrap u64 (str.load_u32_le tbl idx_lo)))
+            (if (ne (band ent_lo (const u64 65535)) (const u64 256))
+              (do
+                (set state (band ent_lo (const u64 65535)))
+                (set flags (band (shr ent_lo (const u64 16)) (const u64 255)))
+                (if (ne (band flags (const u64 2)) (const u64 0))
+                  (do (set ok (bytes.append_u8 hb (cast wrap u32 (shr ent_lo (const u64 24))))))
+                  (do)))
+              (do (set ok (const bool false)))))
+          (do))
+        (set i (add i (const u64 1)))))
+    (if ok
+      (do (if (eq (band flags (const u64 1)) (const u64 0))
+            (do (set ok (const bool false))) (do)))
+      (do))
+    (return ok))
+
+  (fn huffman_decode
+    (doc "Huffman-decode s[off..off+len]; result.ok is false on invalid input.")
+    (params (s string) (off u64) (len u64))
+    (ret buf_result)
+    (effects alloc)
+    (let hb (bytes.new (add (mul len (const u64 2)) (const u64 1))))
+    (let ok (call huffman_decode_append hb s off len))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return (make buf_result
+              (field ok ok)
+              (field data out)))))

@@ -1,0 +1,764 @@
+(anl 1
+  (module anhttp2.frame)
+
+  (import "model.anl"
+    (only ft_data ft_headers ft_priority ft_rst_stream ft_settings
+          ft_push_promise ft_ping ft_goaway ft_window_update ft_continuation
+          flag_end_stream flag_ack flag_end_headers flag_padded flag_priority
+          err_no_error err_protocol err_frame_size err_flow_control
+          set_header_table_size set_enable_push set_max_concurrent_streams
+          set_initial_window_size set_max_frame_size set_max_header_list_size
+          set_enable_connect_protocol set_no_rfc7540_priorities
+          max_window_size max_frame_size_min max_frame_size_max
+          fv_incomplete fv_frame fv_conn_error fv_stream_error
+          feed_ok feed_more feed_conn_error
+          frame_view ser_result
+          be16 be24 be32 be64 udiv urem))
+
+  ;; ------------------------------------------------------------------
+  ;; Constructors for frame_view
+  ;; ------------------------------------------------------------------
+
+  (fn make_fv
+    (inline)
+    (params
+      (status i64) (need u64) (err_code u64) (err_stream u64)
+      (ftype u64) (flags u64) (stream u64) (length u64)
+      (poff u64) (plen u64) (doff u64) (dlen u64)
+      (padlen u64) (has_prio bool) (excl bool) (dep u64) (weight u64)
+      (code u64) (last_stream u64) (promised u64) (opaque u64) (setcount u64))
+    (ret frame_view)
+    (effects)
+    (return (make frame_view
+              (field status status)
+              (field need need)
+              (field err_code err_code)
+              (field err_stream err_stream)
+              (field frame_type ftype)
+              (field flags flags)
+              (field stream stream)
+              (field length length)
+              (field payload_off poff)
+              (field payload_len plen)
+              (field data_off doff)
+              (field data_len dlen)
+              (field pad_len padlen)
+              (field has_priority has_prio)
+              (field exclusive excl)
+              (field dependency dep)
+              (field weight weight)
+              (field code code)
+              (field last_stream last_stream)
+              (field promised promised)
+              (field opaque opaque)
+              (field setting_count setcount))))
+
+  (fn fv_inc
+    (inline)
+    (params (need u64))
+    (ret frame_view)
+    (effects)
+    (return (call make_fv (call fv_incomplete) need (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (const u64 0) (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn fv_conn
+    (inline)
+    (params (code u64))
+    (ret frame_view)
+    (effects)
+    (return (call make_fv (call fv_conn_error) (const u64 0) code (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (const u64 0) (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn fv_stream
+    (inline)
+    (params (stream u64) (code u64))
+    (ret frame_view)
+    (effects)
+    (return (call make_fv (call fv_stream_error) (const u64 0) code stream
+              (const u64 0) (const u64 0) stream (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (const u64 0) (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn fv_basic
+    (inline)
+    (params (ftype u64) (flags u64) (stream u64) (length u64)
+            (poff u64) (plen u64) (doff u64) (dlen u64) (padlen u64))
+    (ret frame_view)
+    (effects)
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              ftype flags stream length poff plen doff dlen padlen
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  ;; ------------------------------------------------------------------
+  ;; Frame parse
+  ;; ------------------------------------------------------------------
+
+  (fn validate_settings_payload
+    (doc "Validate a raw SETTINGS payload (length must be a multiple of 6).")
+    (params (buf string) (off u64) (length u64) (role u64))
+    (ret u64)
+    (effects)
+    ;; returns 0 when valid, otherwise an HTTP/2 error code
+    (let i (const u64 0))
+    (while (lt i length)
+      (do
+        (let id (call be16 buf (add off i)))
+        (let val (call be32 buf (add (add off i) (const u64 2))))
+        (let code (const u64 0))
+        (if (eq id (call set_enable_push))
+          (do
+            (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do))
+            ;; A server must not send ENABLE_PUSH=1.
+            (if (eq role (const u64 0)) (do
+              (if (ne val (const u64 0)) (do (set code (call err_protocol))) (do))) (do)))
+          (do))
+        (if (eq id (call set_initial_window_size))
+          (do (if (gt val (call max_window_size)) (do (set code (call err_flow_control))) (do)))
+          (do))
+        (if (eq id (call set_max_frame_size))
+          (do (if (or (lt val (call max_frame_size_min)) (gt val (call max_frame_size_max)))
+                (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (eq id (call set_enable_connect_protocol))
+          (do (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (eq id (call set_no_rfc7540_priorities))
+          (do (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (ne code (const u64 0)) (do (return code)) (do))
+        (set i (add i (const u64 6)))))
+    (return (const u64 0)))
+
+  (fn frame_validate_settings
+    (doc "Validate SETTINGS payload values for a receiver role (0 client, 1 server).")
+    (params (buf string) (off u64) (length u64) (role u64))
+    (ret u64)
+    (effects)
+    (return (call validate_settings_payload buf off length role)))
+
+  (fn parse_data
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64) (is_padded bool))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (if is_padded
+      (do
+        (if (lt plen (const u64 1))
+          (do (return (call fv_conn (call err_protocol)))) (do))
+        (let padlen_d (cast wrap u64 (str.byte_at buf poff)))
+        (if (gt padlen_d (sub plen (const u64 1)))
+          (do (return (call fv_conn (call err_protocol)))) (do))
+        (let doff_d (add poff (const u64 1)))
+        (let dlen_d (sub (sub plen (const u64 1)) padlen_d))
+        (return (call fv_basic (call ft_data) flags stream flen poff plen doff_d dlen_d padlen_d)))
+      (do
+        (return (call fv_basic (call ft_data) flags stream flen poff plen poff plen (const u64 0))))))
+
+  (fn parse_headers
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64) (is_padded bool))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let pos_h (const u64 0))
+    (let padlen_h (const u64 0))
+    (if is_padded
+      (do
+        (if (lt plen (const u64 1))
+          (do (return (call fv_conn (call err_protocol)))) (do))
+        (set padlen_h (cast wrap u64 (str.byte_at buf poff)))
+        (set pos_h (const u64 1)))
+      (do))
+    (let has_prio_h (ne (band flags (call flag_priority)) (const u64 0)))
+    (if has_prio_h
+      (do
+        (if (gt (add pos_h (const u64 5)) plen)
+          (do (return (call fv_conn (call err_frame_size)))) (do)))
+      (do))
+    (if (gt padlen_h (sub plen pos_h))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let frag_start_h (add poff pos_h))
+    (let frag_len_h (sub (sub plen pos_h) padlen_h))
+    (let excl_h (const bool false))
+    (let dep_h (const u64 0))
+    (let weight_h (const u64 0))
+    (if has_prio_h
+      (do
+        (let pdep_h (call be32 buf frag_start_h))
+        (set excl_h (ne (band pdep_h (const u64 2147483648)) (const u64 0)))
+        (set dep_h (band pdep_h (const u64 2147483647)))
+        (set weight_h (cast wrap u64 (str.byte_at buf (add frag_start_h (const u64 4)))))
+        (if (eq dep_h stream)
+          (do (return (call fv_stream stream (call err_protocol)))) (do)))
+      (do))
+    (if has_prio_h
+      (do
+        (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+                  (call ft_headers) flags stream flen poff plen
+                  (add frag_start_h (const u64 5)) (sub frag_len_h (const u64 5)) padlen_h
+                  (const bool true) excl_h dep_h weight_h
+                  (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+      (do
+        (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+                  (call ft_headers) flags stream flen poff plen
+                  frag_start_h frag_len_h padlen_h
+                  (const bool false) excl_h dep_h weight_h
+                  (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))))
+
+  (fn parse_priority
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (if (ne plen (const u64 5))
+      (do (return (call fv_stream stream (call err_frame_size)))) (do))
+    (let pdep_p (call be32 buf poff))
+    (let excl_p (ne (band pdep_p (const u64 2147483648)) (const u64 0)))
+    (let dep_p (band pdep_p (const u64 2147483647)))
+    (let weight_p (cast wrap u64 (str.byte_at buf (add poff (const u64 4)))))
+    (if (eq dep_p stream)
+      (do (return (call fv_stream stream (call err_protocol)))) (do))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_priority) flags stream flen poff plen poff plen (const u64 0)
+              (const bool true) excl_p dep_p weight_p
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn parse_rst
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (if (ne plen (const u64 4))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (let rst_code (call be32 buf poff))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_rst_stream) flags stream flen poff plen poff plen (const u64 0)
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              rst_code (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn parse_settings
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64) (role u64))
+    (ret frame_view)
+    (effects)
+    (if (ne stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let is_ack (ne (band flags (call flag_ack)) (const u64 0)))
+    (if (and is_ack (ne plen (const u64 0)))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (if (ne (call urem plen (const u64 6)) (const u64 0))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (if (not is_ack)
+      (do
+        (let bad_st (call validate_settings_payload buf poff plen role))
+        (if (ne bad_st (const u64 0))
+          (do (return (call fv_conn bad_st))) (do)))
+      (do))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_settings) flags stream flen poff plen poff plen (const u64 0)
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) (const u64 0)
+              (call udiv plen (const u64 6)))))
+
+  (fn parse_push
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64) (is_padded bool))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let pos_pp (const u64 0))
+    (let padlen_pp (const u64 0))
+    (if is_padded
+      (do
+        (if (lt plen (const u64 1))
+          (do (return (call fv_conn (call err_protocol)))) (do))
+        (set padlen_pp (cast wrap u64 (str.byte_at buf poff)))
+        (set pos_pp (const u64 1)))
+      (do))
+    (if (gt (add pos_pp (const u64 4)) plen)
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (if (gt padlen_pp (sub plen (add pos_pp (const u64 4))))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let promised_pp (band (call be32 buf (add poff pos_pp)) (const u64 2147483647)))
+    (if (eq promised_pp (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (let frag_start_pp (add poff (add pos_pp (const u64 4))))
+    (let frag_len_pp (sub (sub plen (add pos_pp (const u64 4))) padlen_pp))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_push_promise) flags stream flen poff plen frag_start_pp frag_len_pp padlen_pp
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) promised_pp (const u64 0) (const u64 0))))
+
+  (fn parse_ping
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (ne stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (if (ne plen (const u64 8))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (let ping_op (call be64 buf poff))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_ping) flags stream flen poff plen poff plen (const u64 0)
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              (const u64 0) (const u64 0) (const u64 0) ping_op (const u64 0))))
+
+  (fn parse_goaway
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (ne stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (if (lt plen (const u64 8))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (let last_st (band (call be32 buf poff) (const u64 2147483647)))
+    (let goaway_code (call be32 buf (add poff (const u64 4))))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_goaway) flags stream flen poff plen
+              (add poff (const u64 8)) (sub plen (const u64 8)) (const u64 0)
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              goaway_code last_st (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn parse_window_update
+    (params (buf string) (poff u64) (plen u64) (flen u64)
+            (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (ne plen (const u64 4))
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (let inc_wu (band (call be32 buf poff) (const u64 2147483647)))
+    (if (eq inc_wu (const u64 0))
+      (do
+        (if (eq stream (const u64 0))
+          (do (return (call fv_conn (call err_protocol))))
+          (do (return (call fv_stream stream (call err_protocol))))))
+      (do))
+    (return (call make_fv (call fv_frame) (const u64 0) (const u64 0) (const u64 0)
+              (call ft_window_update) flags stream flen poff plen poff plen (const u64 0)
+              (const bool false) (const bool false) (const u64 0) (const u64 0)
+              inc_wu (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
+
+  (fn parse_continuation
+    (params (poff u64) (plen u64) (flen u64) (flags u64) (stream u64))
+    (ret frame_view)
+    (effects)
+    (if (eq stream (const u64 0))
+      (do (return (call fv_conn (call err_protocol)))) (do))
+    (return (call fv_basic (call ft_continuation) flags stream flen poff plen poff plen (const u64 0))))
+
+  (fn frame_parse_role
+    (doc "Parse the frame at buf[off..off+len] for a receiver with the given role (0 client, 1 server).")
+    (params (buf string) (off u64) (len u64) (max_frame_size u64) (role u64))
+    (ret frame_view)
+    (effects)
+    (let total_len (str.len buf))
+    (let start (if (gt off total_len) total_len off))
+    (let avail (if (gt len (sub total_len start)) (sub total_len start) len))
+    (if (lt avail (const u64 9))
+      (do (return (call fv_inc (const u64 9)))) (do))
+    (let flen (call be24 buf start))
+    (let ftype (cast wrap u64 (str.byte_at buf (add start (const u64 3)))))
+    (let flags (cast wrap u64 (str.byte_at buf (add start (const u64 4)))))
+    (let stream (band (call be32 buf (add start (const u64 5))) (const u64 2147483647)))
+    (if (gt flen max_frame_size)
+      (do (return (call fv_conn (call err_frame_size)))) (do))
+    (let need (add (const u64 9) flen))
+    (if (lt avail need)
+      (do (return (call fv_inc need))) (do))
+    (let poff (add start (const u64 9)))
+    (let is_padded (ne (band flags (call flag_padded)) (const u64 0)))
+    (if (eq ftype (call ft_data))
+      (do (return (call parse_data buf poff flen flen flags stream is_padded))) (do))
+    (if (eq ftype (call ft_headers))
+      (do (return (call parse_headers buf poff flen flen flags stream is_padded))) (do))
+    (if (eq ftype (call ft_priority))
+      (do (return (call parse_priority buf poff flen flen flags stream))) (do))
+    (if (eq ftype (call ft_rst_stream))
+      (do (return (call parse_rst buf poff flen flen flags stream))) (do))
+    (if (eq ftype (call ft_settings))
+      (do (return (call parse_settings buf poff flen flen flags stream role))) (do))
+    (if (eq ftype (call ft_push_promise))
+      (do (return (call parse_push buf poff flen flen flags stream is_padded))) (do))
+    (if (eq ftype (call ft_ping))
+      (do (return (call parse_ping buf poff flen flen flags stream))) (do))
+    (if (eq ftype (call ft_goaway))
+      (do (return (call parse_goaway buf poff flen flen flags stream))) (do))
+    (if (eq ftype (call ft_window_update))
+      (do (return (call parse_window_update buf poff flen flen flags stream))) (do))
+    (if (eq ftype (call ft_continuation))
+      (do (return (call parse_continuation poff flen flen flags stream))) (do))
+    (return (call fv_basic ftype flags stream flen poff flen poff flen (const u64 0))))
+
+
+  (fn frame_parse
+    (doc "Parse a frame for a server receiver (see frame_parse_role).")
+    (params (buf string) (off u64) (len u64) (max_frame_size u64))
+    (ret frame_view)
+    (effects)
+    (return (call frame_parse_role buf off len max_frame_size (const u64 1))))
+
+  ;; ------------------------------------------------------------------
+  ;; Frame serialization
+  ;; ------------------------------------------------------------------
+
+  (fn ser_fail
+    (inline)
+    (params (code u64))
+    (ret ser_result)
+    (effects)
+    (let empty "")
+    (return (make ser_result
+              (field ok (const bool false))
+              (field data empty)
+              (field err_code code))))
+
+  (fn ser_ok
+    (inline)
+    (params (s string))
+    (ret ser_result)
+    (effects)
+    (return (make ser_result
+              (field ok (const bool true))
+              (field data s)
+              (field err_code (const u64 0)))))
+
+  (fn push_be16
+    (inline)
+    (params (b i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let r1 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let r2 (bytes.append_u8 b (cast wrap u32 (band v (const u64 255)))))
+    (drop r1)
+    (drop r2)
+    (return (const unit)))
+
+  (fn push_be24
+    (inline)
+    (params (b i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let r1 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let r2 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let r3 (bytes.append_u8 b (cast wrap u32 (band v (const u64 255)))))
+    (drop r1) (drop r2) (drop r3)
+    (return (const unit)))
+
+  (fn push_be32
+    (inline)
+    (params (b i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let r1 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let r2 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let r3 (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let r4 (bytes.append_u8 b (cast wrap u32 (band v (const u64 255)))))
+    (drop r1) (drop r2) (drop r3) (drop r4)
+    (return (const unit)))
+
+  (fn frame_header
+    (doc "Serialize a 9-byte frame header, returning an empty string when fields are out of range.")
+    (params (length u64) (ftype u64) (flags u64) (stream u64))
+    (ret string)
+    (effects alloc)
+    (if (gt length (call max_frame_size_max)) (do (return "")) (do))
+    (if (gt ftype (const u64 255)) (do (return "")) (do))
+    (if (gt flags (const u64 255)) (do (return "")) (do))
+    (if (gt stream (call max_window_size)) (do (return "")) (do))
+    (let b (bytes.new (const u64 9)))
+    (call push_be24 b length)
+    (let p1 (bytes.append_u8 b (cast wrap u32 ftype)))
+    (let p2 (bytes.append_u8 b (cast wrap u32 flags)))
+    (call push_be32 b stream)
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop p1) (drop p2)
+    (return out))
+
+  (fn serialize_payload
+    (params (ftype u64) (flags u64) (stream u64) (burst string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (let n (str.len burst))
+    (if (gt n max_frame_size) (do (return (call ser_fail (call err_frame_size)))) (do))
+    (let h (call frame_header n ftype flags stream))
+    (if (eq (str.len h) (const u64 0)) (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new (add n (const u64 9))))
+    (let a1 (bytes.append_str b h))
+    (let a2 (bytes.append_str b burst))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1) (drop a2)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_data
+    (doc "Serialize a DATA frame. pad_len is only used when padded is true.")
+    (params (stream u64) (end_stream bool) (padded bool) (pad_len u64)
+            (data string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (if padded
+      (do (if (gt pad_len (const u64 255)) (do (return (call ser_fail (call err_protocol)))) (do)))
+      (do))
+    (let extra_d (if padded (add (const u64 1) pad_len) (const u64 0)))
+    (let n_d (add (str.len data) extra_d))
+    (if (gt n_d max_frame_size) (do (return (call ser_fail (call err_frame_size)))) (do))
+    (let flags_d (const u64 0))
+    (if end_stream (do (set flags_d (bor flags_d (call flag_end_stream)))) (do))
+    (if padded (do (set flags_d (bor flags_d (call flag_padded)))) (do))
+    (let h_d (call frame_header n_d (call ft_data) flags_d stream))
+    (if (eq (str.len h_d) (const u64 0)) (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b_d (bytes.new n_d))
+    (let a1_d (bytes.append_str b_d h_d))
+    (if padded
+      (do (let a2_d (bytes.append_u8 b_d (cast wrap u32 pad_len))) (drop a2_d))
+      (do))
+    (let a3_d (bytes.append_str b_d data))
+    (if padded
+      (do
+        (let i_d (const u64 0))
+        (while (lt i_d pad_len)
+          (do
+            (let rz_d (bytes.append_u8 b_d (const u32 0)))
+            (drop rz_d)
+            (set i_d (add i_d (const u64 1))))))
+      (do))
+    (let out_d (bytes.take_string b_d))
+    (bytes.free b_d)
+    (drop a1_d) (drop a3_d)
+    (return (call ser_ok out_d)))
+
+  (fn frame_ser_headers
+    (doc "Serialize a HEADERS frame.")
+    (params (stream u64) (end_stream bool) (end_headers bool)
+            (padded bool) (pad_len u64)
+            (has_priority bool) (exclusive bool) (dependency u64) (weight u64)
+            (fragment string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (if has_priority
+      (do
+        (if (or (or (eq dependency stream) (gt dependency (call max_window_size)))
+                (gt weight (const u64 255)))
+          (do (return (call ser_fail (call err_protocol)))) (do)))
+      (do (if (gt weight (const u64 255)) (do (return (call ser_fail (call err_protocol)))) (do))))
+    (if padded
+      (do (if (gt pad_len (const u64 255)) (do (return (call ser_fail (call err_protocol)))) (do)))
+      (do))
+    (let extra (const u64 0))
+    (if padded (do (set extra (add extra (const u64 1)))) (do))
+    (if has_priority (do (set extra (add extra (const u64 5)))) (do))
+    (let n (add (add (str.len fragment) extra) (if padded pad_len (const u64 0))))
+    (if (gt n max_frame_size) (do (return (call ser_fail (call err_frame_size)))) (do))
+    (let flags (const u64 0))
+    (if end_stream (do (set flags (bor flags (call flag_end_stream)))) (do))
+    (if end_headers (do (set flags (bor flags (call flag_end_headers)))) (do))
+    (if padded (do (set flags (bor flags (call flag_padded)))) (do))
+    (if has_priority (do (set flags (bor flags (call flag_priority)))) (do))
+    (let h (call frame_header n (call ft_headers) flags stream))
+    (if (eq (str.len h) (const u64 0)) (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new n))
+    (let a1 (bytes.append_str b h))
+    (if padded
+      (do (let a2 (bytes.append_u8 b (cast wrap u32 pad_len))) (drop a2))
+      (do))
+    (if has_priority
+      (do
+        (let depv (if exclusive (bor dependency (const u64 2147483648)) dependency))
+        (call push_be32 b depv)
+        (let a3 (bytes.append_u8 b (cast wrap u32 weight)))
+        (drop a3))
+      (do))
+    (let a4 (bytes.append_str b fragment))
+    (if padded
+      (do
+        (let i (const u64 0))
+        (while (lt i pad_len)
+          (do (let rz (bytes.append_u8 b (const u32 0))) (drop rz)
+              (set i (add i (const u64 1))))))
+      (do))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1) (drop a4)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_priority
+    (params (stream u64) (exclusive bool) (dependency u64) (weight u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (or (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+                (or (eq dependency stream) (gt dependency (call max_window_size))))
+            (gt weight (const u64 255)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new (const u64 14)))
+    (let h (call frame_header (const u64 5) (call ft_priority) (const u64 0) stream))
+    (let a1 (bytes.append_str b h))
+    (let depv (if exclusive (bor dependency (const u64 2147483648)) dependency))
+    (call push_be32 b depv)
+    (let a2 (bytes.append_u8 b (cast wrap u32 weight)))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1) (drop a2)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_rst
+    (params (stream u64) (code u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+            (gt code (const u64 4294967295)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new (const u64 13)))
+    (let h (call frame_header (const u64 4) (call ft_rst_stream) (const u64 0) stream))
+    (let a1 (bytes.append_str b h))
+    (call push_be32 b code)
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_settings
+    (doc "Serialize a SETTINGS frame. params is raw payload (6 bytes per setting).")
+    (params (ack bool) (params string) (max_frame_size u64) (role u64))
+    (ret ser_result)
+    (effects alloc)
+    (let n (str.len params))
+    (if (ne (call urem n (const u64 6)) (const u64 0))
+      (do (return (call ser_fail (call err_frame_size)))) (do))
+    (if (and ack (ne n (const u64 0)))
+      (do (return (call ser_fail (call err_frame_size)))) (do))
+    (if (not ack)
+      (do
+        (let bad (call validate_settings_payload params (const u64 0) n role))
+        (if (ne bad (const u64 0))
+          (do (return (call ser_fail bad))) (do)))
+      (do))
+    (let flags (if ack (call flag_ack) (const u64 0)))
+    (return (call serialize_payload (call ft_settings) flags (const u64 0) params max_frame_size)))
+
+  (fn frame_ser_push_promise
+    (params (stream u64) (end_headers bool) (padded bool) (pad_len u64)
+            (promised u64) (fragment string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+            (or (eq promised (const u64 0)) (gt promised (call max_window_size))))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (if padded
+      (do (if (gt pad_len (const u64 255)) (do (return (call ser_fail (call err_protocol)))) (do)))
+      (do))
+    (let n (add (add (str.len fragment) (const u64 4))
+             (add (if padded (const u64 1) (const u64 0))
+                  (if padded pad_len (const u64 0)))))
+    (if (gt n max_frame_size) (do (return (call ser_fail (call err_frame_size)))) (do))
+    (let flags (const u64 0))
+    (if end_headers (do (set flags (bor flags (call flag_end_headers)))) (do))
+    (if padded (do (set flags (bor flags (call flag_padded)))) (do))
+    (let h (call frame_header n (call ft_push_promise) flags stream))
+    (if (eq (str.len h) (const u64 0)) (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new n))
+    (let a1 (bytes.append_str b h))
+    (if padded (do (let a2 (bytes.append_u8 b (cast wrap u32 pad_len))) (drop a2)) (do))
+    (call push_be32 b promised)
+    (let a3 (bytes.append_str b fragment))
+    (if padded
+      (do
+        (let i (const u64 0))
+        (while (lt i pad_len)
+          (do (let rz (bytes.append_u8 b (const u32 0))) (drop rz)
+              (set i (add i (const u64 1))))))
+      (do))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1) (drop a3)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_ping
+    (params (ack bool) (opaque u64))
+    (ret ser_result)
+    (effects alloc)
+    (let flags (if ack (call flag_ack) (const u64 0)))
+    (let b (bytes.new (const u64 17)))
+    (let h (call frame_header (const u64 8) (call ft_ping) flags (const u64 0)))
+    (let a1 (bytes.append_str b h))
+    (call push_be32 b (shr opaque (const u64 32)))
+    (call push_be32 b (band opaque (const u64 4294967295)))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_goaway
+    (params (last_stream u64) (code u64) (debug string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (gt last_stream (call max_window_size)) (gt code (const u64 4294967295)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (let n (add (const u64 8) (str.len debug)))
+    (if (gt n max_frame_size) (do (return (call ser_fail (call err_frame_size)))) (do))
+    (let b (bytes.new n))
+    (let h (call frame_header n (call ft_goaway) (const u64 0) (const u64 0)))
+    (let a1 (bytes.append_str b h))
+    (call push_be32 b last_stream)
+    (call push_be32 b code)
+    (let a2 (bytes.append_str b debug))
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1) (drop a2)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_window_update
+    (params (stream u64) (increment u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (or (gt stream (call max_window_size)) (eq increment (const u64 0)))
+            (gt increment (call max_window_size)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (let b (bytes.new (const u64 13)))
+    (let h (call frame_header (const u64 4) (call ft_window_update) (const u64 0) stream))
+    (let a1 (bytes.append_str b h))
+    (call push_be32 b increment)
+    (let out (bytes.take_string b))
+    (bytes.free b)
+    (drop a1)
+    (return (call ser_ok out)))
+
+  (fn frame_ser_continuation
+    (params (stream u64) (end_headers bool) (fragment string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (let flags (if end_headers (call flag_end_headers) (const u64 0)))
+    (return (call serialize_payload (call ft_continuation) flags stream fragment max_frame_size)))
+
+  (fn frame_ser_unknown
+    (params (ftype u64) (flags u64) (stream u64) (payload string) (max_frame_size u64))
+    (ret ser_result)
+    (effects alloc)
+    (if (or (or (lt ftype (call ft_continuation)) (gt ftype (const u64 255)))
+            (gt stream (call max_window_size)))
+      (do (return (call ser_fail (call err_protocol)))) (do))
+    (return (call serialize_payload ftype flags stream payload max_frame_size))))

@@ -1,0 +1,91 @@
+(anl 1
+  (module anhttp2.util)
+
+  (import "model.anl" (only udiv urem))
+
+  (fn hex_val
+    (params (c u8))
+    (ret u32)
+    (effects)
+    (let x (cast wrap u32 c))
+    (if (and (ge x (const u32 48)) (le x (const u32 57)))
+      (do (return (sub x (const u32 48)))) (do))
+    (if (and (ge x (const u32 97)) (le x (const u32 102)))
+      (do (return (add (sub x (const u32 97)) (const u32 10)))) (do))
+    (if (and (ge x (const u32 65)) (le x (const u32 70)))
+      (do (return (add (sub x (const u32 65)) (const u32 10)))) (do))
+    (return (const u32 0)))
+
+  (fn hex_decode
+    (doc "Decode an even-length lowercase/uppercase hex string into a new byte string.")
+    (params (s string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len s))
+    (let outn (call udiv n (const u64 2)))
+    (let hb (bytes.new outn))
+    (let i (const u64 0))
+    (while (lt i outn)
+      (do
+        (let hi (call hex_val (str.byte_at s (shl i (const u64 1)))))
+        (let lo (call hex_val (str.byte_at s (add (shl i (const u64 1)) (const u64 1)))))
+        (let v (bor (shl hi (const u32 4)) lo))
+        (let ok (bytes.append_u8 hb (band v (const u32 255))))
+        (drop ok)
+        (set i (add i (const u64 1)))))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return out))
+
+  (fn hex_encode
+    (doc "Hex-encode a string as lowercase ASCII.")
+    (params (s string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len s))
+    (let hb (bytes.new (shl n (const u64 1))))
+    (let digits "0123456789abcdef")
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u64 (str.byte_at s i)))
+        (let hi (cast wrap u32 (str.byte_at digits (shr b (const u64 4)))))
+        (let lo (cast wrap u32 (str.byte_at digits (band b (const u64 15)))))
+        (let ok (bytes.append2_u8 hb hi lo))
+        (drop ok)
+        (set i (add i (const u64 1)))))
+    (let out (bytes.take_string hb))
+    (bytes.free hb)
+    (return out))
+
+  (fn read_le32
+    (params (s string) (pos u64))
+    (ret u64)
+    (effects)
+    (let b0 (cast wrap u64 (str.byte_at s pos)))
+    (let b1 (cast wrap u64 (str.byte_at s (add pos (const u64 1)))))
+    (let b2 (cast wrap u64 (str.byte_at s (add pos (const u64 2)))))
+    (let b3 (cast wrap u64 (str.byte_at s (add pos (const u64 3)))))
+    (return (bor (bor b0 (shl b1 (const u64 8)))
+                 (bor (shl b2 (const u64 16)) (shl b3 (const u64 24))))))
+
+  (fn println_hex
+    (params (s string))
+    (ret unit)
+    (effects io alloc)
+    (println (call hex_encode s))
+    (return (const unit)))
+
+  (fn append_u64_dec
+    (params (hb i64) (x u64))
+    (ret bool)
+    (effects alloc)
+    (let s (str.from_u64 x))
+    (return (bytes.append_str hb s)))
+
+  (fn bool_digit
+    (params (b bool))
+    (ret string)
+    (effects)
+    (if b (do (return "1")) (do (return "0"))))
+)
