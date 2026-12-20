@@ -1,5 +1,5 @@
-ANLANGC ?= /home/zwy/projects/anhttp2-refs/toolchain/anlangc
-ANLANG_STD ?= /home/zwy/projects/anhttp2-refs/toolchain/std
+ANLANGC ?= /home/zwy/projects/AnLangCode/build/anlangc
+ANLANG_STD ?= /home/zwy/projects/AnLangCode/anlang/lib/std
 ANLANG_INCLUDE_PATH := $(ANLANG_STD)
 export ANLANG_INCLUDE_PATH
 
