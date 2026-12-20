@@ -888,13 +888,6 @@
     ;; Spans hold absolute offsets into the connection body buffer; validate
     ;; against the whole buffer so offsets resolve correctly on repeated feeds.
     (let body (bytes.as_string bh0 (const u64 0) (bytes.len bh0)))
-    (let vok (const bool false))
-    (let seglen (sub (bytes.len bh0) hbase))
-    (if (eq seglen (const u64 0))
-      (do (set vok (const bool true)))
-      (do
-        (let segbody (bytes.as_string bh0 hbase seglen))
-        (set vok (call span_value_valid segbody (const u64 0) seglen))))
     (if (eq st (call hp_status_error))
       (do
         (drop body)
@@ -908,6 +901,19 @@
     ;; comment above: if hp_status error branch returns; otherwise continue
     (if (ne (band meta (const u64 1)) (const u64 0))
       (do (drop body) (return (const u64 0))) (do))
+    (let vok (const bool true))
+    (let seglen (sub (bytes.len bh0) hbase))
+    (if (gt seglen (const u64 0))
+      (do
+        (let segbody (bytes.as_string bh0 hbase seglen))
+        (set vok (call span_value_valid segbody (const u64 0) seglen)))
+      (do))
+    (if (not vok)
+      (do
+        (drop body)
+        (call conn_ev_stream_error h target (call err_protocol))
+        (return (const u64 0)))
+      (do))
     (let vres (const i64 0))
     (let clv (cast wrap i64 (const i64 -1)))
     (if (eq (band meta (const u64 4)) (const u64 4))

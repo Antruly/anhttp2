@@ -682,6 +682,23 @@
     (call assert_eq_u64 (call conn_ev_aux1 h3 (const u64 1)) (const u64 1))
     (drop hblock)
     (call conn_free h3)
+    ;; Control byte in a header value is also a stream PROTOCOL_ERROR.
+    (let h4 (call conn_new_ex (const u64 1) (const u64 16384) (const u64 65536)
+               (const u64 100) (const u64 65535)))
+    (let hb4 (call hex_decode "8287840101614003782d610101"))
+    (let headers4 (call frame_ok (call frame_ser_headers (const u64 1) (const bool false)
+                     (const bool true) (const bool false) (const u64 0)
+                     (const bool false) (const bool false) (const u64 0) (const u64 0)
+                     hb4 (const u64 16384))))
+    (let all4 (str.concat (str.concat pref settings) headers4))
+    (let res4 (call conn_feed h4 all4 (const u64 0) (str.len all4)))
+    (call assert_eq_i64 (get res4 status) (call feed_ok))
+    (drop res4)
+    (call assert_eq_u64 (call conn_ev_count h4) (const u64 2))
+    (call assert_eq_i64 (call conn_ev_type h4 (const u64 1)) (const i64 11))
+    (call assert_eq_u64 (call conn_ev_aux1 h4 (const u64 1)) (const u64 1))
+    (drop hb4)
+    (call conn_free h4)
     (return (const unit)))
 
   (fn test_hpack_enc_responses_huffman
