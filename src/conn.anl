@@ -66,15 +66,36 @@
     (params (h i64) (i u64))
     (ret u32)
     (effects alloc)
-    (return (vec.get_u32 h i (const u32 0))))
+    (return (vec.get_u32_unchecked h i)))
 
   (fn cset
     (inline)
     (params (h i64) (i u64) (v u32))
     (ret unit)
     (effects alloc)
-    (let r (vec.set_u32 h i v))
+    (let r (vec.set_u32_unchecked h i v))
     (drop r)
+    (return (const unit)))
+
+  (fn cvec_ensure
+    (doc "Ensure a u32 vec has capacity for need elements, growing geometrically.")
+    (params (v i64) (need u64))
+    (ret unit)
+    (effects alloc)
+    (let cap (vec.capacity_u32 v))
+    (if (lt cap need)
+      (do
+        (let tgt need)
+        (if (and (gt cap (const u64 0)) (lt cap (const u64 1152921504606846976)))
+          (do
+            (let dbl (shl cap (const u64 1)))
+            (while (and (lt dbl need) (lt dbl (const u64 1152921504606846976)))
+              (do (set dbl (shl dbl (const u64 1)))))
+            (if (ge dbl need) (do (set tgt dbl)) (do)))
+          (do))
+        (let r (vec.reserve_u32 v tgt))
+        (drop r))
+      (do))
     (return (const unit)))
 
   (fn cget_handle
@@ -82,8 +103,8 @@
     (params (h i64) (i u64))
     (ret i64)
     (effects alloc)
-    (let lo (vec.get_u32 h i (const u32 0)))
-    (let hi (vec.get_u32 h (add i (const u64 1)) (const u32 0)))
+    (let lo (vec.get_u32_unchecked h i))
+    (let hi (vec.get_u32_unchecked h (add i (const u64 1))))
     (return (call handle_from lo hi)))
 
   (fn cset_handle
@@ -129,16 +150,16 @@
     (params (v i64) (pos u64))
     (ret u64)
     (effects alloc)
-    (let lo (cast wrap u64 (vec.get_u32 v pos (const u32 0))))
-    (let hi (cast wrap u64 (vec.get_u32 v (add pos (const u64 1)) (const u32 0))))
+    (let lo (cast wrap u64 (vec.get_u32_unchecked v pos)))
+    (let hi (cast wrap u64 (vec.get_u32_unchecked v (add pos (const u64 1)))))
     (return (bor lo (shl hi (const u64 32)))))
 
   (fn vec_set64
     (params (v i64) (pos u64) (x u64))
     (ret unit)
     (effects alloc)
-    (let r1 (vec.set_u32 v pos (call u64_lo x)))
-    (let r2 (vec.set_u32 v (add pos (const u64 1)) (call u64_hi x)))
+    (let r1 (vec.set_u32_unchecked v pos (call u64_lo x)))
+    (let r2 (vec.set_u32_unchecked v (add pos (const u64 1)) (call u64_hi x)))
     (drop r1) (drop r2)
     (return (const unit)))
 
@@ -258,11 +279,11 @@
     (while (lt i ne)
       (do
         (let base (mul i stride))
-        (let pinned (vec.get_u32 ev (add base (const u64 9)) (const u32 0)))
+        (let pinned (vec.get_u32_unchecked ev (add base (const u64 9))))
         (if (or (eq pinned (const u32 1)) (eq pinned (const u32 2)))
           (do
-            (let l0 (vec.get_u32 ev (add base (const u64 10)) (const u32 0)))
-            (let h0 (vec.get_u32 ev (add base (const u64 11)) (const u32 0)))
+            (let l0 (vec.get_u32_unchecked ev (add base (const u64 10))))
+            (let h0 (vec.get_u32_unchecked ev (add base (const u64 11))))
             (str.unpin (call handle_from l0 h0)))
           (do))
         (set i (add i (const u64 1)))))
@@ -323,7 +344,7 @@
     (let probes (const u64 0))
     (while (lt probes sz)
       (do
-        (let v (vec.get_u32 sh bucket (const u32 0)))
+        (let v (vec.get_u32_unchecked sh bucket))
         (if (eq v (const u32 0))
           (do (return (const u64 18446744073709551615)))
           (do
@@ -332,7 +353,7 @@
               (do
                 (let slot (sub (cast wrap u64 v) (const u64 1)))
                 (let sv (call cget_handle h (const u64 24)))
-                (let sid (cast wrap u64 (vec.get_u32 sv (mul slot (const u64 12)) (const u32 0))))
+                (let sid (cast wrap u64 (vec.get_u32_unchecked sv (mul slot (const u64 12)))))
                 (if (eq sid id)
                   (do (return slot))
                   (do))))))
@@ -366,7 +387,7 @@
             (let v (vec.get_u32 nv b (const u32 0)))
             (if (eq v (const u32 0))
               (do
-                (let wr (vec.set_u32 nv b (cast wrap u32 (add i (const u64 1)))))
+                (let wr (vec.set_u32_unchecked nv b (cast wrap u32 (add i (const u64 1)))))
                 (drop wr)
                 (set placed (const bool true)))
               (do (set b (band (add b (const u64 1)) mask))))))
@@ -431,10 +452,10 @@
               (do
                 (let slot (sub (cast wrap u64 v) (const u64 1)))
                 (let sv (call cget_handle h (const u64 24)))
-                (let sid (cast wrap u64 (vec.get_u32 sv (mul slot (const u64 12)) (const u32 0))))
+                (let sid (cast wrap u64 (vec.get_u32_unchecked sv (mul slot (const u64 12)))))
                 (if (eq sid id)
                   (do
-                    (let wr (vec.set_u32 sh b (const u32 4294967295)))
+                    (let wr (vec.set_u32_unchecked sh b (const u32 4294967295)))
                     (drop wr)
                     (set done (const bool true)))
                   (do))))))
@@ -466,7 +487,7 @@
                 (let sid (cast wrap u64 (vec.get_u32 sv (mul sl (const u64 12)) (const u32 0))))
                 (if (eq sid id)
                   (do
-                    (let wr (vec.set_u32 sh b (cast wrap u32 (add slot (const u64 1)))))
+                    (let wr (vec.set_u32_unchecked sh b (cast wrap u32 (add slot (const u64 1)))))
                     (drop wr)
                     (set done (const bool true)))
                   (do))))))
@@ -497,14 +518,14 @@
     (ret u32)
     (effects alloc)
     (let sv (call cget_handle h (const u64 24)))
-    (return (vec.get_u32 sv (add (mul slot (const u64 12)) field) (const u32 0))))
+    (return (vec.get_u32_unchecked sv (add (mul slot (const u64 12)) field))))
 
   (fn st_set
     (params (h i64) (slot u64) (field u64) (v u32))
     (ret unit)
     (effects alloc)
     (let sv (call cget_handle h (const u64 24)))
-    (let r (vec.set_u32 sv (add (mul slot (const u64 12)) field) v))
+    (let r (vec.set_u32_unchecked sv (add (mul slot (const u64 12)) field) v))
     (drop r)
     (return (const unit)))
 
@@ -529,12 +550,13 @@
     (effects alloc)
     (let sv (call cget_handle h (const u64 24)))
     (let slot (call st_count h))
-    (let a0 (vec.append_u32_6 sv (cast wrap u32 id) (cast wrap u32 state)
-              (cast wrap u32 recv_win) (call i64_to_u32 send_win)
-              (const u32 0) (const u32 0)))
-    (let a1 (vec.append_u32_6 sv (const u32 0) (const u32 0) (const u32 0)
-              (const u32 0) (const u32 0) (const u32 0)))
-    (drop a0) (drop a1)
+    (let oldlen (vec.len_u32 sv))
+    (call cvec_ensure sv (add oldlen (const u64 12)))
+    (let a0 (vec.append_u32_4_unchecked sv (cast wrap u32 id) (cast wrap u32 state)
+              (cast wrap u32 recv_win) (call i64_to_u32 send_win)))
+    (let a1 (vec.append_u32_4_unchecked sv (const u32 0) (const u32 0) (const u32 0) (const u32 0)))
+    (let a2 (vec.append_u32_4_unchecked sv (const u32 0) (const u32 0) (const u32 0) (const u32 0)))
+    (drop a0) (drop a1) (drop a2)
     (let role (cast wrap u64 (call cget h (const u64 0))))
     (if (call conn_is_peer_parity role id)
       (do (call cset h (const u64 44) (cast wrap u32 (add (cast wrap u64 (call cget h (const u64 44))) (const u64 1)))))
@@ -551,7 +573,7 @@
     (let sv (call cget_handle h (const u64 24)))
     (let n (call st_count h))
     (if (ge slot n) (do (return (const unit))) (do))
-    (let id (cast wrap u64 (vec.get_u32 sv (mul slot (const u64 12)) (const u32 0))))
+    (let id (cast wrap u64 (vec.get_u32_unchecked sv (mul slot (const u64 12)))))
     (let role (cast wrap u64 (call cget h (const u64 0))))
     (if (call conn_is_peer_parity role id)
       (do (call cset h (const u64 44) (cast wrap u32 (sub (cast wrap u64 (call cget h (const u64 44))) (const u64 1)))))
@@ -564,7 +586,7 @@
         (let ok (vec.copy_within_u32 sv (mul slot (const u64 12))
                   (mul last (const u64 12)) (const u64 12)))
         (drop ok)
-        (let moved (cast wrap u64 (vec.get_u32 sv (mul slot (const u64 12)) (const u32 0))))
+        (let moved (cast wrap u64 (vec.get_u32_unchecked sv (mul slot (const u64 12)))))
         (call sh_update_slot h moved slot))
       (do))
     (let sl (vec.set_len_u32 sv (mul last (const u64 12))))
@@ -599,13 +621,17 @@
     (ret unit)
     (effects alloc)
     (let ev (call cget_handle h (const u64 26)))
-    (let b0 (vec.append_u32_6 ev (cast wrap u32 etype) (call u64_lo stream) (call u64_hi stream)
-              (call u64_lo flags) (call u64_lo off) (call u64_lo len)))
-    (let b1 (vec.append_u32_6 ev (call u64_lo a1) (call u64_lo a2) (call u64_lo a3)
-              (cast wrap u32 pinned) plo phi))
-    (let b2 (vec.append_u32_4 ev (call u64_lo hstart) (call u64_hi hstart)
+    (let oldlen (vec.len_u32 ev))
+    (call cvec_ensure ev (add oldlen (const u64 16)))
+    (let b0 (vec.append_u32_4_unchecked ev (cast wrap u32 etype) (call u64_lo stream)
+              (call u64_hi stream) (call u64_lo flags)))
+    (let b1 (vec.append_u32_4_unchecked ev (call u64_lo off) (call u64_lo len)
+              (call u64_lo a1) (call u64_lo a2)))
+    (let b2 (vec.append_u32_4_unchecked ev (call u64_lo a3) (cast wrap u32 pinned)
+              plo phi))
+    (let b3 (vec.append_u32_4_unchecked ev (call u64_lo hstart) (call u64_hi hstart)
               (call u64_lo hcount) (call u64_hi hcount)))
-    (drop b0) (drop b1) (drop b2)
+    (drop b0) (drop b1) (drop b2) (drop b3)
     (return (const unit)))
 
   (fn conn_ev_count
@@ -622,7 +648,7 @@
     (ret u32)
     (effects alloc)
     (let ev (call cget_handle h (const u64 26)))
-    (return (vec.get_u32 ev (add (mul i (const u64 16)) field) (const u32 0))))
+    (return (vec.get_u32_unchecked ev (add (mul i (const u64 16)) field))))
 
   (fn conn_ev_type
     (inline)
@@ -911,7 +937,7 @@
     (drop res)
     ;; Spans hold absolute offsets into the connection body buffer; validate
     ;; against the whole buffer so offsets resolve correctly on repeated feeds.
-    (let body (bytes.as_string bh0 (const u64 0) (bytes.len bh0)))
+    (let body (bytes.slice_to_string_unchecked bh0 (const u64 0) (bytes.len bh0)))
     (if (eq st (call hp_status_error))
       (do
         (drop body)
@@ -929,7 +955,7 @@
     (let clv (cast wrap i64 (const i64 -1)))
     (let npv (if is_req (call hpack_dec_take_prevalid dec) (const bool false)))
     (let seglen (if is_req (sub (bytes.len bh0) hbase) (const u64 0)))
-    (let segv (if is_req (bytes.as_string bh0 hbase seglen) ""))
+    (let segv (if is_req (bytes.slice_to_string_unchecked bh0 hbase seglen) ""))
     (let dynv (call hpack_dec_store_view dec))
     (if is_req
       (do
@@ -1476,7 +1502,7 @@
     (let bb (call cget_handle h (const u64 30)))
     (if (gt dlen (const u64 0))
       (do
-        (let frag (str.slice work doff dlen))
+        (let frag (str.slice_unchecked work doff (add doff dlen)))
         (let ok (vec.append_str_u32 bb frag))
         (drop ok)
         (drop frag))
@@ -1499,7 +1525,7 @@
     (let meta (cast wrap u64 (call cget h (const u64 20))))
     (if end_headers
       (do
-        (let frag (str.slice work doff dlen))
+        (let frag (str.slice_unchecked work doff (add doff dlen)))
         (let r (call conn_decode_block h frag id id (const u64 0) flags meta))
         (drop frag)
         (drop fv)
@@ -1536,7 +1562,7 @@
     (let meta (cast wrap u64 (call cget h (const u64 20))))
     (if end_headers
       (do
-        (let frag (str.slice work doff dlen))
+        (let frag (str.slice_unchecked work doff (add doff dlen)))
         (let r (call conn_decode_block h frag promised id promised flags meta))
         (drop frag)
         (drop fv)
@@ -1677,8 +1703,8 @@
         (str.unpin (call handle_from llo lhi))
         (call cset h (const u64 39) (band f2 (const u32 4294967294)))
         (let chunk (if (eq start (const u64 0))
-                     (if (eq avail total) buf (str.slice buf start avail))
-                     (str.slice buf start avail)))
+                     (if (eq avail total) buf (str.slice_unchecked buf start (add start avail)))
+                     (str.slice_unchecked buf start (add start avail))))
         (set work (str.concat left chunk))
         (set work_off (const u64 0))
         (set wend (str.len work))
@@ -1694,7 +1720,7 @@
         (let match (const bool true))
         (while (and match (and (lt cur wend) (lt pp (const u64 24))))
           (do
-            (if (ne (str.byte_at work cur) (str.byte_at pref pp))
+            (if (ne (str.byte_at_unchecked work cur) (str.byte_at_unchecked pref pp))
               (do (set match (const bool false)))
               (do
                 (set cur (add cur (const u64 1)))
@@ -1727,7 +1753,7 @@
           (do
             (if (lt cur wend)
               (do
-                (let rem (str.slice work cur (sub wend cur)))
+                (let rem (str.slice_unchecked work cur wend))
                 (let pid (str.pin rem))
                 (drop rem)
                 (call cset h (const u64 32) (call handle_to_lo pid))
@@ -1759,8 +1785,8 @@
               (do
                 (let flen (call be24 work cur))
                 (let total_f2 (add (const u64 9) flen))
-                (let ftype (cast wrap u64 (str.byte_at work (add cur (const u64 3)))))
-                (let fflags (cast wrap u64 (str.byte_at work (add cur (const u64 4)))))
+                (let ftype (cast wrap u64 (str.byte_at_unchecked work (add cur (const u64 3)))))
+                (let fflags (cast wrap u64 (str.byte_at_unchecked work (add cur (const u64 4)))))
                 (let cfz (call cget h (const u64 1)))
                 ;; First frame must be a non-ACK SETTINGS frame.
                 (let first_ok (const bool true))
