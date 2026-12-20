@@ -46,9 +46,12 @@ make test          # logic_test, RFC vectors, diff, split, fuzz
 make bench         # five-column alternating benchmark (needs dev references)
 ```
 
-The default toolchain paths point at the workspace snapshot. Override with
+The default toolchain paths point at the local AnLangCode checkout
+(`/home/zwy/projects/AnLangCode/build/anlangc` and
+`/home/zwy/projects/AnLangCode/anlang/lib/std`), which provides the byte-buffer
+and unchecked-SIMD primitives used by the optimized paths. Override with
 `ANLANGC=... ANLANG_STD=...` or the reference directory variables documented in
-the Makefile.
+the Makefile to use another checkout or snapshot.
 
 CLI smoke test (`build/anhttp2` reads one test case per stdin line):
 
@@ -161,19 +164,23 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
 `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 
-The first-round baseline (15 alternating rounds, `taskset -c 0`) is recorded in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). It is slower than nghttp2/hidi on most
-workloads (nghttp2/anhttp2 ratios 0.25x-0.78x, and
-frame_parse_small 1.15x vs hidi); **neither performance stage is reached yet**.
-The documented bottlenecks (HPACK encoder linear searches and string slices,
-per-event `vec.push_u32` calls, scalar Huffman nibble loop, and benchmark-loop
-allocation retention in peak RSS) are the follow-up optimization work. No
-workloads or measurement rules were changed to hide the gap.
+Round-2 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native now beats nghttp2 on all
+nine workloads by 1.24x-2.44x and is faster than hidi or within 5% on eight of
+nine workloads (`data_16k` 1.04x; the rest 1.33x-3.70x). `request_stream` remains
+at 0.49x of hidi because the hidi harness is a reduced-scope lower bound for that
+workload (frame parse + HPACK decode only, without stream state, flow control,
+events or HTTP semantic validation). Peak RSS fell from ~320 MB to ~12.5 MB;
+most of the remainder is the 8.3 MB of immutable decoded strings retained by the
+2,000-iteration `huffman_decode` loop. Stage 2 (>= 1.2x hidi everywhere and lower
+RSS than both references) is **not reached yet**; the remaining bottlenecks and
+needed primitives are documented in `docs/BENCHMARKS.md`. No workloads or
+measurement rules were changed to hide any gap.
 
 ## Status
 
 Pre-1.0. Functional scope of the original project brief is implemented and
-tested; performance targets are the remaining work. See
+tested; performance work continues toward the stage-2 target. See
 [CHANGELOG.md](CHANGELOG.md) for the feature list and
 [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for compliance notes.
 

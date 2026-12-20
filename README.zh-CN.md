@@ -42,8 +42,10 @@ make test          # logic_test、RFC 向量、差分、split、fuzz
 make bench         # 五套实现交替基准（需要开发期参考物）
 ```
 
-工具链默认指向工作区快照，可通过 `ANLANGC=... ANLANG_STD=...` 或 Makefile 中的
-参考物变量覆盖。
+工具链默认指向本机 AnLangCode checkout（`/home/zwy/projects/AnLangCode/build/anlangc`
+与 `/home/zwy/projects/AnLangCode/anlang/lib/std`），其提供优化路径所用的字节缓冲与
+unchecked SIMD 原语；可通过 `ANLANGC=... ANLANG_STD=...` 或 Makefile 中的参考物变量
+覆盖为其它快照。
 
 CLI 冒烟（`build/anhttp2` 从 stdin 每行读一条用例）：
 
@@ -123,16 +125,19 @@ PROTOCOL_ERROR。
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-首轮基线（15 轮交替、`taskset -c 0`）见
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。当前大多数负载仍慢于 nghttp2/hidi
-（nghttp2/anhttp2 多在 0.25x-0.78x；frame_parse_small 对 hidi 1.15x），
-**第一/第二阶段性能目标均未达到**。已记录瓶颈与后续优化方向（HPACK 编码器线性
-查找与字符串切片、逐字段事件 push、标量 Huffman nibble 循环、基准循环分配
-驻留导致的峰值 RSS）。未通过更换负载或口径隐藏差距。
+第二轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。anhttp2 native 在全部 9 条负载上
+快于 nghttp2 1.24x-2.44x；对 hidi，9 条中 8 条更快或在 ±5% 内（data_16k 1.04x，
+其余 1.33x-3.70x）。`request_stream` 为 hidi 的 0.49x，但 hidi 在该负载的
+harness 仅做帧解析与 HPACK 解码（不含流状态机、流控、事件与 HTTP 语义校验），
+是简化口径的下界。峰值 RSS 从约 320 MB 降到约 12.5 MB，其中约 8.3 MB 是
+2000 次 `huffman_decode` 迭代保留的不可变输出字符串。第二阶段目标（对 hidi
+全部 ≥1.2x 且 RSS 低于两者）**尚未达到**；剩余瓶颈与所需原语记录在
+`docs/BENCHMARKS.md`。未通过更换负载或口径隐藏差距。
 
 ## 状态
 
-pre-1.0。简报要求的功能范围已实现并通过测试；性能优化是剩余工作。变更列表见
+pre-1.0。简报要求的功能范围已实现并通过测试；性能优化仍在向第二阶段推进。变更列表见
 [CHANGELOG.md](CHANGELOG.md)，合规说明见
 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 

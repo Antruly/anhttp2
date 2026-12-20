@@ -38,3 +38,27 @@ Entries are generated from conventional commit subjects.
   `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
   `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 - Repository rules and documentation aligned with the AnLang repositories.
+
+### Changed
+
+- Performance round 2: HPACK decoder/encoder reuse byte buffers and avoid
+  per-header string allocations; static table uses open-addressed exact/name
+  hash slots and the dynamic table uses compact order/hash index vectors;
+  Huffman encoding uses packed pair tables with in-place string output and
+  Huffman decoding uses a 12-bit fast table plus canonical long-code path;
+  HTTP validation operates on spans with SIMD fast paths; connection/frame hot
+  paths batch event writes and cache stream state. Round-2 medians beat nghttp2
+  by 1.24x-2.44x on all workloads and are at or above hidi on 8/9 workloads
+  (`request_stream` remains below the reduced-scope hidi harness); peak RSS
+  dropped from ~320 MB to ~12.5 MB.
+- Makefile toolchain defaults now point at the AnLangCode checkout that provides
+  the byte-buffer and unchecked-SIMD primitives used by the optimized paths
+  (`ANLANGC`/`ANLANG_STD` remain overridable).
+- `huffman_decode` returns an exact-sized decoded string instead of retaining
+  the 2x-capacity scratch buffer.
+
+### Fixed
+
+- Connection fast-path HTTP validation now rejects control bytes in header
+  values (the block-level control-byte scan result was previously unused),
+  matching nghttp2; added a regression test.
