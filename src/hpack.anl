@@ -1312,12 +1312,12 @@
         (if (and (lt nlen (const u64 32768)) (lt vlen (const u64 32768)))
           (do
             (let pk (bor (cast wrap u32 nlen) (shl (cast wrap u32 vlen) (const u32 15))))
-            (let rl0 (vec.append_u32_4_unchecked spans pk (cast wrap u32 noff) mcls (const u32 0)))
+            (let rl0 (vec.append_u32_4 spans pk (cast wrap u32 noff) mcls (const u32 0)))
             (drop rl0))
           (do
             (let ovi (shr (vec.len_u32 ovh) (const u64 1)))
             (let rl1 (vec.append_u32_2 ovh (cast wrap u32 nlen) (cast wrap u32 vlen)))
-            (let rl2 (vec.append_u32_4_unchecked spans (bor (const u32 2147483648) (cast wrap u32 ovi))
+            (let rl2 (vec.append_u32_4 spans (bor (const u32 2147483648) (cast wrap u32 ovi))
                         (cast wrap u32 noff) mcls (const u32 0)))
             (drop rl1) (drop rl2))))
       (do
@@ -1335,7 +1335,7 @@
                           (cast wrap u32 noff)))
                 (drop r1) (drop r2))))
           (do
-            (let r (vec.append_u32_4_unchecked spans (cast wrap u32 noff) (cast wrap u32 nlen)
+            (let r (vec.append_u32_4 spans (cast wrap u32 noff) (cast wrap u32 nlen)
                       (cast wrap u32 voff) (cast wrap u32 vlen)))
             (drop r)))))
     (return (const unit)))
@@ -1733,9 +1733,6 @@
     (if (and cache_en (gt mvc (const i64 0)))
       (do (set gen_pre (vec.get_u32_unchecked mvc (const u64 74))))
       (do))
-    (let hlen_pre (vec.len_u32 hdrs))
-    (let hcap_need (add hlen_pre (shl (sub end start) (const u64 2))))
-    (call hp_vec_ensure hdrs hcap_need)
     (while (and (not done) (lt pos end))
       (do
         (let b (cast wrap u64 (str.byte_at_unchecked block pos)))
@@ -1833,12 +1830,12 @@
                         (if (and (lt nlen (const u64 32768)) (lt vlen (const u64 32768)))
                           (do
                             (let pkl (bor (cast wrap u32 nlen) (shl (cast wrap u32 vlen) (const u32 15))))
-                            (let rspcl (vec.append_u32_4_unchecked hdrs pkl (cast wrap u32 sloc) mcls (const u32 0)))
+                            (let rspcl (vec.append_u32_4 hdrs pkl (cast wrap u32 sloc) mcls (const u32 0)))
                             (drop rspcl))
                           (do
                             (let ovil (shr (vec.len_u32 ovh) (const u64 1)))
                             (let r1l (vec.append_u32_2 ovh (cast wrap u32 nlen) (cast wrap u32 vlen)))
-                            (let r2l (vec.append_u32_4_unchecked hdrs (bor (const u32 2147483648) (cast wrap u32 ovil))
+                            (let r2l (vec.append_u32_4 hdrs (bor (const u32 2147483648) (cast wrap u32 ovil))
                                         (cast wrap u32 sloc) mcls (const u32 0)))
                             (drop r1l) (drop r2l))))
                       (do
@@ -1856,7 +1853,7 @@
                                             (cast wrap u32 sloc)))
                                 (drop r1x) (drop r2x))))
                           (do
-                            (let rsp2 (vec.append_u32_4_unchecked hdrs (cast wrap u32 sloc) (cast wrap u32 nlen)
+                            (let rsp2 (vec.append_u32_4 hdrs (cast wrap u32 sloc) (cast wrap u32 nlen)
                                         (cast wrap u32 (add sloc nlen)) (cast wrap u32 vlen)))
                             (drop rsp2))))))))
               (do))
