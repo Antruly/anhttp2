@@ -1,0 +1,5 @@
+name = "anhttp2"
+entry = "src/main.anl"
+
+[build]
+out = "build/anhttp2"
