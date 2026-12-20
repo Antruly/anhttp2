@@ -816,10 +816,6 @@
     ;; PUSH_PROMISE from a client (received by a server) is a protocol error.
     (if (and (eq ftype (call ft_push_promise)) (eq role (call role_server)))
       (do (return (call err_protocol))) (do))
-    ;; A server cannot open an idle stream with HEADERS; only PUSH_PROMISE.
-    (if (and (and (eq ftype (call ft_headers)) (eq role (call role_client)))
-             (ne (band stream_id (const u64 1)) (const u64 0)))
-      (do (return (call err_protocol))) (do))
     (let slot (call st_find h stream_id))
     (if (eq ftype (call ft_headers))
       (do
@@ -831,7 +827,16 @@
                               (ne (band stream_id (const u64 1)) (const u64 0))
                               (eq (band stream_id (const u64 1)) (const u64 0))))
             (if (not peer_parity)
-              (do (return (call err_protocol))) (do))
+              (do
+                (let lastloc (cast wrap u64 (call cget h (const u64 14))))
+                (if (le stream_id lastloc)
+                  (do
+                    (set meta (bor meta (const u64 1)))
+                    (call conn_ev_stream_error h stream_id (call err_stream_closed))
+                    (call cset h (const u64 20) (cast wrap u32 meta))
+                    (return (const u64 0)))
+                  (do (return (call err_protocol)))))
+              (do))
             (let last_peer1 (cast wrap u64 (call cget h (const u64 13))))
             (if (le stream_id last_peer1)
               (do

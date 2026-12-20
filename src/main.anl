@@ -18,7 +18,7 @@
   (import "huffman.anl" (only huffman_encode huffman_decode))
   (import "hpack.anl"
     (only hpack_dec_new hpack_dec_free hpack_dec_decode
-          hpack_dec_set_max_header_list_size
+          hpack_dec_set_max_header_list_size hpack_dec_table_bytes
           hpack_enc_new hpack_enc_free hpack_enc_encode
           hpack_enc_set_table_size))
   (import "conn.anl"
@@ -80,11 +80,12 @@
     (ret unit)
     (effects io alloc)
     (let nt (call split_whitespace_count line))
-    (if (lt nt (const u64 3))
+    (if (lt nt (const u64 2))
       (do (println "BADLINE") (return (const unit))) (do))
     (let mx (call parse_u64 (call split_whitespace_part line (const u64 0))))
     (let role (call parse_u64 (call split_whitespace_part line (const u64 1))))
-    (let fh (call hex_decode (call split_whitespace_part line (const u64 2))))
+    (let htok (if (ge nt (const u64 3)) (call split_whitespace_part line (const u64 2)) "-"))
+    (let fh (if (str.eq htok "-") "" (call hex_decode htok)))
     (let fv (call frame_parse_role fh (const u64 0) (str.len fh) mx role))
     (call emit_frame_result fv)
     (return (const unit)))
@@ -139,7 +140,8 @@
         (if (lt nt (add bi (const u64 3)))
           (do (println "BADLINE") (set err (const bool true)))
           (do
-            (let bh (call hex_decode (call split_whitespace_part line (add bi (const u64 3)))))
+            (let btok (call split_whitespace_part line (add bi (const u64 3))))
+            (let bh (if (str.eq btok "-") "" (call hex_decode btok)))
             (let res (call hpack_dec_decode dec bh (const u64 0) (str.len bh) spans))
             (let st (get res status))
             (let er (get res err))
@@ -166,7 +168,9 @@
                     (print ",")
                     (print (call hex_encode (call hdr_value body spans hi)))
                     (set hi (add hi (const u64 1)))))
-                (println "")))
+                (println "")
+                (print "Z ")
+                (println (call hpack_dec_table_bytes dec))))
             (drop body)
             (set bi (add bi (const u64 1)))))))
     (if (not err)
@@ -192,8 +196,10 @@
     (let i (const u64 0))
     (while (lt i nh)
       (do
-        (let nm (call hex_decode (call split_whitespace_part line (add (const u64 2) (shl i (const u64 1))))))
-        (let vl (call hex_decode (call split_whitespace_part line (add (const u64 3) (shl i (const u64 1))))))
+        (let ntok (call split_whitespace_part line (add (const u64 2) (shl i (const u64 1)))))
+        (let vtok (call split_whitespace_part line (add (const u64 3) (shl i (const u64 1)))))
+        (let nm (if (str.eq ntok "-") "" (call hex_decode ntok)))
+        (let vl (if (str.eq vtok "-") "" (call hex_decode vtok)))
         (let noff (bytes.len hb))
         (let nlen (str.len nm))
         (let a1 (bytes.append_str hb nm))
@@ -236,8 +242,10 @@
     (let i (const u64 0))
     (while (lt i nh)
       (do
-        (let nm (call hex_decode (call split_whitespace_part line (add (const u64 2) (shl i (const u64 1))))))
-        (let vl (call hex_decode (call split_whitespace_part line (add (const u64 3) (shl i (const u64 1))))))
+        (let ntok (call split_whitespace_part line (add (const u64 2) (shl i (const u64 1)))))
+        (let vtok (call split_whitespace_part line (add (const u64 3) (shl i (const u64 1)))))
+        (let nm (if (str.eq ntok "-") "" (call hex_decode ntok)))
+        (let vl (if (str.eq vtok "-") "" (call hex_decode vtok)))
         (let noff (bytes.len hb))
         (let nlen (str.len nm))
         (let a1 (bytes.append_str hb nm))
@@ -379,6 +387,7 @@
     (let nch (call parse_u64 (call split_whitespace_part line (const u64 5))))
     (if (lt nt (add (const u64 6) nch))
       (do (println "BADLINE") (return (const unit))) (do))
+    (println "BEGIN")
     (let h (call conn_new_ex role maxf maxhl maxc (const u64 65535)))
     (let oi (const u64 0))
     (while (lt oi nopen)

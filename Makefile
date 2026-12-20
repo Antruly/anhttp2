@@ -8,26 +8,48 @@ CLANGXX ?= clang++
 CFLAGS ?= -O2
 BENCH_CFLAGS ?= -O3
 BENCH_NATIVE ?= -O3 -march=native
-NGHTTP2_DIR ?= /home/zwy/projects/anhttp2-refs/nghttp2
-HIDI_DIR ?= /home/zwy/projects/anhttp2-refs/hidi
-HPACK_DIR ?= /home/zwy/projects/anhttp2-refs/hpack
-BOOST_INC ?= /home/zwy/projects/anhttp2-refs/boost/usr/include
-VERILITH_DIR ?= /home/zwy/projects/anhttp2-refs/verilith-h2
+
+REFS ?= /home/zwy/projects/anhttp2-refs
+NGHTTP2_DIR ?= $(REFS)/nghttp2
+NGHTTP2_BUILD ?= $(NGHTTP2_DIR)/build-ng
+NGHTTP2_LIB := $(NGHTTP2_BUILD)/lib/libnghttp2.a
+NGHTTP2_INCS := -I$(NGHTTP2_DIR)/lib/includes -I$(NGHTTP2_BUILD)/lib/includes \
+                -I$(NGHTTP2_DIR)/lib -I$(NGHTTP2_BUILD)
+HIDI_DIR ?= $(REFS)/hidi
+HPACK_DIR ?= $(REFS)/hpack
+BOOST_INC ?= $(REFS)/boost/usr/include
+HIDI_INCS := -I$(HIDI_DIR)/include -I$(HIDI_DIR)/src -I$(HPACK_DIR)/include \
+             -I$(BOOST_INC) -I$(REFS)/kelcoro/include -I$(REFS)/AnyAny/include \
+             -I$(REFS)/logic_guards/include -I$(REFS)/strswitch/include
+HIDI_CPP_SRCS := $(HPACK_DIR)/src/decoder.cpp $(HPACK_DIR)/src/dynamic_table.cpp \
+                 $(HPACK_DIR)/src/huffman.cpp $(HPACK_DIR)/src/static_table.cpp \
+                 $(HIDI_DIR)/src/h2protocol.cpp
+HIDI_OBJ_DIR := $(CURDIR)/build/hidi_obj
+HIDI_OBJS := $(patsubst %.cpp,$(HIDI_OBJ_DIR)/%.o,$(notdir $(HIDI_CPP_SRCS)))
+HIDI_STD := -std=c++20 -O3 -march=native -ffunction-sections -fdata-sections $(HIDI_INCS)
+HIDI_LINK := -Wl,--gc-sections
+VERILITH_DIR ?= $(REFS)/verilith-h2
+VERILITH_TARGET := $(CURDIR)/build/cargo-diff
 CARGO ?= cargo
 
 CPU ?= native
 BUILD := build
 
-.PHONY: all prepare check build build-baseline test diff-test split-test bench clean
+.PHONY: all prepare check build build-baseline build-diff build-bench \
+        test diff-test split-test bench clean
 
 all: build
 
 prepare:
-	@mkdir -p $(BUILD)
+	@mkdir -p $(BUILD) $(HIDI_OBJ_DIR)
 
 check:
 	$(ANLANGC) check src/main.anl
+	@for f in src/model.anl src/util.anl src/tables.anl src/huffman.anl \
+	          src/frame.anl src/hpack.anl src/http.anl src/conn.anl; do \
+	  $(ANLANGC) check $$f || exit 1; done
 	@if [ -f tests/logic_test.anl ]; then $(ANLANGC) check tests/logic_test.anl; fi
+	@if [ -f tests/bench/bench_anhttp2.anl ]; then $(ANLANGC) check tests/bench/bench_anhttp2.anl; fi
 
 build: prepare
 	$(ANLANGC) build --cpu $(CPU) src/main.anl -o $(BUILD)/anhttp2
@@ -38,16 +60,49 @@ build-baseline: prepare
 	$(ANLANGC) build --cpu baseline src/main.anl -o $(BUILD)/anhttp2_baseline
 	@if [ -f tests/bench/bench_anhttp2.anl ]; then $(ANLANGC) build --cpu baseline tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2_baseline; fi
 
-test: build
+build-diff: prepare
+	$(CC) $(CFLAGS) $(NGHTTP2_INCS) tests/diff/nghttp2_oracle.c $(NGHTTP2_LIB) -lm -o $(BUILD)/nghttp2_oracle
+	@for f in $(HIDI_CPP_SRCS); do \
+	  b=$$(basename $$f .cpp); \
+	  if [ ! -f $(HIDI_OBJ_DIR)/$$b.o ] || [ $$f -nt $(HIDI_OBJ_DIR)/$$b.o ]; then \
+	    $(CLANGXX) $(HIDI_STD) -c $$f -o $(HIDI_OBJ_DIR)/$$b.o || exit 1; \
+	  fi; \
+	done
+	@if [ ! -f $(HIDI_OBJ_DIR)/hidi_oracle.o ] || [ tests/diff/hidi_oracle.cpp -nt $(HIDI_OBJ_DIR)/hidi_oracle.o ]; then \
+	  $(CLANGXX) $(HIDI_STD) -c tests/diff/hidi_oracle.cpp -o $(HIDI_OBJ_DIR)/hidi_oracle.o || exit 1; \
+	fi
+	$(CLANGXX) $(HIDI_LINK) $(HIDI_OBJ_DIR)/hidi_oracle.o $(HIDI_OBJS) -o $(BUILD)/hidi_oracle
+	CARGO_TARGET_DIR=$(VERILITH_TARGET) $(CARGO) build --release --offline \
+	  --manifest-path tests/diff/verilith_oracle/Cargo.toml
+
+build-bench: prepare
+	$(CC) $(CFLAGS) $(NGHTTP2_INCS) tests/bench/nghttp2_gen.c $(NGHTTP2_LIB) -lm -o $(BUILD)/nghttp2_gen
+	$(CC) $(BENCH_CFLAGS) $(NGHTTP2_INCS) tests/bench/bench_nghttp2.c $(NGHTTP2_LIB) -lm -o $(BUILD)/bench_nghttp2
+	$(CC) $(BENCH_NATIVE) $(NGHTTP2_INCS) tests/bench/bench_nghttp2.c $(NGHTTP2_LIB) -lm -o $(BUILD)/bench_nghttp2_native
+	@for f in $(HIDI_CPP_SRCS); do \
+	  b=$$(basename $$f .cpp); \
+	  if [ ! -f $(HIDI_OBJ_DIR)/$$b.o ] || [ $$f -nt $(HIDI_OBJ_DIR)/$$b.o ]; then \
+	    $(CLANGXX) $(HIDI_STD) -c $$f -o $(HIDI_OBJ_DIR)/$$b.o || exit 1; \
+	  fi; \
+	done
+	@if [ ! -f $(HIDI_OBJ_DIR)/bench_hidi.o ] || [ tests/bench/bench_hidi.cpp -nt $(HIDI_OBJ_DIR)/bench_hidi.o ]; then \
+	  $(CLANGXX) $(HIDI_STD) -c tests/bench/bench_hidi.cpp -o $(HIDI_OBJ_DIR)/bench_hidi.o || exit 1; \
+	fi
+	$(CLANGXX) $(HIDI_LINK) $(HIDI_OBJ_DIR)/bench_hidi.o $(HIDI_OBJS) -o $(BUILD)/bench_hidi
+	$(ANLANGC) build --cpu native tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2
+	$(ANLANGC) build --cpu baseline tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2_baseline
+	$(ANLANGC) build --cpu native src/main.anl -o $(BUILD)/anhttp2
+
+test: build build-diff
 	./tests/run_tests.sh
 
-diff-test: build
+diff-test: build build-diff
 	./tests/diff_test.sh
 
 split-test: build
 	./tests/split_test.sh
 
-bench: build
+bench: build build-bench
 	./tests/bench/run_bench.sh
 
 clean:

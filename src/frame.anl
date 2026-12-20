@@ -182,14 +182,15 @@
       (do))
     (let has_prio_h (ne (band flags (call flag_priority)) (const u64 0)))
     (let prio_len (if has_prio_h (const u64 5) (const u64 0)))
-    (if (gt (add pos_h prio_len) plen)
+    (if is_padded
       (do
-        (if has_prio_h
-          (do (return (call fv_conn (call err_frame_size))))
-          (do)))
-      (do))
-    (if (gt padlen_h (sub plen (add pos_h prio_len)))
-      (do (return (call fv_conn (call err_protocol)))) (do))
+        (if (lt plen (add (const u64 1) padlen_h))
+          (do (return (call fv_conn (call err_protocol)))) (do))
+        (if (lt plen (add (add (const u64 1) padlen_h) prio_len))
+          (do (return (call fv_conn (call err_protocol)))) (do)))
+      (do
+        (if (gt prio_len plen)
+          (do (return (call fv_conn (call err_frame_size)))) (do))))
     (let prio_start_h (add poff pos_h))
     (let frag_start_h (add prio_start_h prio_len))
     (let frag_len_h (sub (sub plen (add pos_h prio_len)) padlen_h))
@@ -292,20 +293,12 @@
         (if (lt plen (const u64 1))
           (do (return (call fv_conn (call err_protocol)))) (do))
         (set padlen_pp (cast wrap u64 (str.byte_at buf poff)))
-        (set pos_pp (const u64 1)))
-      (do))
-    (if (gt (add pos_pp (const u64 4)) plen)
+        (set pos_pp (const u64 1))
+        (if (lt plen (add (add (const u64 1) padlen_pp) (const u64 4)))
+          (do (return (call fv_conn (call err_protocol)))) (do)))
       (do
-        (if is_padded
-          (do
-            (if (gt padlen_pp (const u64 0))
-              (do (return (call fv_conn (call err_protocol)))) (do))
-            (if (gt plen (const u64 0))
-              (do (return (call fv_conn (call err_frame_size)))) (do)))
-          (do (return (call fv_conn (call err_frame_size))))))
-      (do
-        (if (gt padlen_pp (sub plen (add pos_pp (const u64 4))))
-          (do (return (call fv_conn (call err_protocol)))) (do))))
+        (if (lt plen (const u64 4))
+          (do (return (call fv_conn (call err_frame_size)))) (do))))
     (let promised_pp (band (call be32 buf (add poff pos_pp)) (const u64 2147483647)))
     (if (eq promised_pp (const u64 0))
       (do (return (call fv_conn (call err_protocol)))) (do))

@@ -299,6 +299,13 @@
     (call dyn_evict_to_fit h (const u64 0))
     (return (const unit)))
 
+  (fn hpack_dec_table_bytes
+    (doc "Current dynamic table size in bytes (name+value+32 per entry).")
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 h (const u64 3) (const u32 0)))))
+
   (fn hpack_dec_set_max_header_list_size
     (params (h i64) (max_size u64))
     (ret unit)

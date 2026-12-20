@@ -1,0 +1,10 @@
+[package]
+name = "verilith-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+verilith-h2 = { path = "/home/zwy/projects/anhttp2-refs/verilith-h2" }
+
+[profile.release]
+opt-level = 3
