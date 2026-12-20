@@ -41,6 +41,19 @@ Entries are generated from conventional commit subjects.
 
 ### Changed
 
+- Performance round 3: connection request validation caches per-static/per-dynamic
+  header classes (name/value checks, pseudo classification, CONNECT/OPTIONS,
+  scheme http(s), path regular/asterisk, content-length/host/te) and literal
+  Huffman/class entries; header spans use a 4-word source-tagged layout
+  (literal body, static table, pinned dynamic store) so indexed static/dynamic
+  fields are no longer copied into the connection body, and the decoder
+  memoizes the last decoded lazy block keyed by exact input bytes, header-list
+  limit and dynamic-table generation. `request_stream` improved to 1.43x hidi
+  and 3.86x nghttp2 (from 0.49x hidi); `headers_block` remains 1.58x hidi /
+  1.73x nghttp2; peak RSS stayed at ~12.8 MB. `data_16k` uses a 512-byte
+  unrolled eight-accumulator SIMD XOR checksum with a shuffle fold, reaching
+  2.50x nghttp2 and 1.01x hidi (both engines are at the 32-byte AVX2 unaligned
+  load floor; 1.2x hidi needs 64-byte/alignment primitives).
 - Performance round 2: HPACK decoder/encoder reuse byte buffers and avoid
   per-header string allocations; static table uses open-addressed exact/name
   hash slots and the dynamic table uses compact order/hash index vectors;

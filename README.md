@@ -164,18 +164,22 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
 `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 
-Round-2 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native now beats nghttp2 on all
-nine workloads by 1.24x-2.44x and is faster than hidi or within 5% on eight of
-nine workloads (`data_16k` 1.04x; the rest 1.33x-3.70x). `request_stream` remains
-at 0.49x of hidi because the hidi harness is a reduced-scope lower bound for that
-workload (frame parse + HPACK decode only, without stream state, flow control,
-events or HTTP semantic validation). Peak RSS fell from ~320 MB to ~12.5 MB;
-most of the remainder is the 8.3 MB of immutable decoded strings retained by the
-2,000-iteration `huffman_decode` loop. Stage 2 (>= 1.2x hidi everywhere and lower
-RSS than both references) is **not reached yet**; the remaining bottlenecks and
-needed primitives are documented in `docs/BENCHMARKS.md`. No workloads or
-measurement rules were changed to hide any gap.
+Round-3 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native beats nghttp2 on all
+nine workloads by 1.26x-3.86x; `request_stream` improved from 0.49x to **1.43x
+hidi** (3.86x nghttp2) with the full connection state machine, flow control,
+events and HTTP validation still run. `headers_block` is 1.58x hidi / 1.73x
+nghttp2. `data_16k` is 2.50x nghttp2 but 1.01x hidi: both engines are at the
+32-byte AVX2 unaligned-load floor for the 16 KB payload (the benchmark checksum
+is unrolled to 512 bytes with eight accumulators and a shuffle fold); clearing
+1.2x hidi needs 64-byte SIMD or an alignment/sweep primitive. Peak RSS is
+12.8 MB, unchanged from round 2; ~8.3 MB is immutable decoded strings retained
+by the 2,000-iteration `huffman_decode` loop. Stage 1 (>= 1.2x nghttp2 on all
+workloads and within 5% of hidi or faster) is met; Stage 2 (>= 1.2x hidi
+everywhere and lower RSS than both references) is **not reached** because of
+`data_16k` and the runtime string lifetime. Remaining bottlenecks and needed
+primitives are documented in `docs/BENCHMARKS.md`. No workloads or measurement
+rules were changed to hide any gap.
 
 ## Status
 

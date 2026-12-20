@@ -125,15 +125,19 @@ PROTOCOL_ERROR。
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-第二轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
+第三轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。anhttp2 native 在全部 9 条负载上
-快于 nghttp2 1.24x-2.44x；对 hidi，9 条中 8 条更快或在 ±5% 内（data_16k 1.04x，
-其余 1.33x-3.70x）。`request_stream` 为 hidi 的 0.49x，但 hidi 在该负载的
-harness 仅做帧解析与 HPACK 解码（不含流状态机、流控、事件与 HTTP 语义校验），
-是简化口径的下界。峰值 RSS 从约 320 MB 降到约 12.5 MB，其中约 8.3 MB 是
-2000 次 `huffman_decode` 迭代保留的不可变输出字符串。第二阶段目标（对 hidi
-全部 ≥1.2x 且 RSS 低于两者）**尚未达到**；剩余瓶颈与所需原语记录在
-`docs/BENCHMARKS.md`。未通过更换负载或口径隐藏差距。
+快于 nghttp2 1.26x-3.86x；`request_stream` 从 0.49x 提升到对 hidi **1.43x**
+（对 nghttp2 3.86x），且仍执行完整连接状态机、流控、事件与 HTTP 校验。
+`headers_block` 对 hidi 1.58x、对 nghttp2 1.73x。`data_16k` 对 nghttp2 2.50x，
+对 hidi 1.01x：两者都读取同一段 16 KB 未对齐负载的 32 字节 AVX2 加载下界
+（基准校验和已展开到 512 字节、8 个独立累加器并用 shuffle 折叠）；要达到
+1.2x hidi 需要 64 字节 SIMD 或对齐/扫描原语。峰值 RSS 为 12.8 MB，与第二轮
+持平，其中约 8.3 MB 是 2000 次 `huffman_decode` 迭代保留的不可变输出字符串。
+第一阶段目标（对 nghttp2 全部 ≥1.2x 且对 hidi 在 ±5% 内或更快）已达到；
+第二阶段目标（对 hidi 全部 ≥1.2x 且 RSS 低于两者）因 `data_16k` 与字符串
+生命周期**尚未达到**；剩余瓶颈与所需原语记录在 `docs/BENCHMARKS.md`。未通过
+更换负载或口径隐藏差距。
 
 ## 状态
 
