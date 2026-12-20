@@ -41,6 +41,24 @@ Entries are generated from conventional commit subjects.
 
 ### Changed
 
+- Performance round 4: the Huffman encoder accumulates bits in a 64-bit
+  register and writes 4/8-byte chunks directly into a pre-sized `bytes` buffer
+  with unchecked table/input reads; the HPACK encoder writes integers, string
+  prefixes and literals through a cursor into one pre-sized output buffer
+  (dropping the redundant second Huffman pass). `hpack_encode_100` improved
+  from 1.26x to 1.79x nghttp2 / 1.88x hidi and `hpack_encode_browser` is
+  2.42x / 2.35x. Connection state, stream/event records, cached header-span
+  replay, HTTP validators, frame header/payload reads and HPACK integer/string
+  decoding now use unchecked `vec`/`str` primitives with geometric span/event
+  capacity growth; `request_stream` callgrind Ir dropped from 24.34M to 17.21M
+  (~29%) and median is 406.6 ns (4.61x nghttp2 / 1.68x hidi); `headers_block`
+  is 1.89x / 1.73x and `huffman_decode` 1.73x / 1.32x. `data_16k` is unchanged
+  in structure at 253.3 ns (2.47x nghttp2, 1.03x hidi): both engines sit at the
+  32-byte AVX2 unaligned-load floor, and 1.2x hidi still needs 64-byte SIMD,
+  aligned loads or a pointer/alignment query primitive. Peak RSS stays ~12.8 MB
+  (12.5-12.9 MB across repeats), dominated by retained `huffman_decode` output
+  strings.
+
 - Performance round 3: connection request validation caches per-static/per-dynamic
   header classes (name/value checks, pseudo classification, CONNECT/OPTIONS,
   scheme http(s), path regular/asterisk, content-length/host/te) and literal

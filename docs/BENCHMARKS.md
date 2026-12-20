@@ -58,6 +58,57 @@ Notes on口径 (methodology):
   the runtime `args`/`file`/`time` builtins directly and a 32-byte SIMD XOR
   checksum; workloads, iteration counts and measured work are unchanged.
 
+## Results (round 4, 3 x 15 alternating rounds, median / min ns/op)
+
+Round-4 work targets the remaining instruction-level bottlenecks in the
+encoder, decoder and connection path; the message bundle, iteration counts and
+measured operations are unchanged.
+
+| workload | nghttp2 -O3 (ns) | nghttp2 native (ns) | hidi (ns) | anhttp2 native (ns) | anhttp2 baseline (ns) | nghttp2/anhttp2 | hidi/anhttp2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| hpack_decode_browser | 5219.6 / 4267.5 | 5182.8 / 4264.6 | 4484.7 / 3671.2 | 3041.0 / 2487.1 | 3175.2 / 2584.0 | 1.72x | 1.47x |
+| hpack_decode_100 | 31598.3 / 25727.4 | 31418.0 / 25739.0 | 34683.7 / 28072.1 | 15564.9 / 12631.0 | 16244.2 / 13240.6 | 2.03x | 2.23x |
+| hpack_encode_browser | 640.1 / 511.2 | 638.4 / 515.4 | 621.9 / 508.0 | 264.9 / 212.9 | 291.6 / 231.8 | 2.42x | 2.35x |
+| hpack_encode_100 | 23707.7 / 19002.7 | 23672.4 / 19259.7 | 24967.2 / 20187.2 | 13269.9 / 10798.4 | 14011.0 / 11488.0 | 1.79x | 1.88x |
+| huffman_decode | 22557.9 / 18470.8 | 22624.1 / 18463.0 | 17230.2 / 14152.4 | 13037.4 / 10822.1 | 13403.7 / 11074.8 | 1.73x | 1.32x |
+| frame_parse_small | 13.3 / 10.1 | 13.2 / 10.6 | 29.7 / 24.3 | 6.3 / 5.0 | 6.8 / 5.5 | 2.12x | 4.74x |
+| data_16k | 627.0 / 516.1 | 426.1 / 343.0 | 261.3 / 214.9 | 253.3 / 208.7 | 260.7 / 212.1 | 2.47x | 1.03x |
+| request_stream | 1876.3 / 1541.6 | 1878.3 / 1518.3 | 684.7 / 547.3 | 406.6 / 341.4 | 419.6 / 344.1 | 4.61x | 1.68x |
+| headers_block | 40732.2 / 33262.0 | 41006.8 / 33129.5 | 37212.3 / 30135.9 | 21565.2 / 18032.8 | 22406.4 / 18446.1 | 1.89x | 1.73x |
+
+Round-4 optimizations:
+
+- **Huffman encoder and HPACK encoder output path**: the Huffman encoder now
+  accumulates bits in a 64-bit register, writes 4/8-byte chunks directly with
+  unchecked stores into a pre-sized `bytes` buffer, and reads the code/pair
+  tables through unchecked loads. The HPACK encoder writes integers, string
+  prefixes and encoded/raw literals through a cursor into one pre-sized output
+  buffer, removing the redundant second Huffman pass for non-shortening
+  strings. `hpack_encode_100` improved from 1.26x to **1.79x nghttp2** and
+  **1.88x hidi**; `hpack_encode_browser` is 2.42x / 2.35x.
+- **Huffman decoder**: table and input reads use unchecked primitives once the
+  decoder's own bounds checks pass (keeping the original inlined append fast
+  path). `huffman_decode` is 1.73x nghttp2 / 1.32x hidi; decode and
+  `headers_block` benefit from the same loop.
+- **Unchecked connection/HPACK/HTTP/frame hot paths**: connection state,
+  stream/event records, cached header-span replay, HTTP header classification
+  and validators, frame header/payload reads and HPACK integer/string decoding
+  now use unchecked `vec`/`str` primitives; span/event/cache buffers grow
+  geometrically instead of exact-size reallocations. `request_stream`
+  instruction count (callgrind, same bench entry) dropped from 24.34M to
+  17.21M (~29%), with median 406.6 ns (4.61x nghttp2, 1.68x hidi);
+  `headers_block` reached 1.89x nghttp2 / 1.73x hidi.
+- **`data_16k`**: the same 512-byte unrolled eight-accumulator SIMD XOR checksum
+  with shuffle fold is retained. At 253.3 ns median it is 2.47x nghttp2 and
+  1.03x hidi; interleaved isolated runs show parity (anhttp2 within ~1% of
+  hidi, sometimes faster). Both engines remain at the 32-byte AVX2
+  unaligned-load floor; no aligned load, pointer-address/alignment query or
+  wider vector primitive is available in the language to remove the
+  cache-line splits.
+
+All round-3 Huffman tables, dynamic-table semantics and public API span
+layouts are unchanged.
+
 ## Results (round 3, 3 x 15 alternating rounds, median / min ns/op)
 
 Round-3 changes target `request_stream`, `headers_block` and overhead rather
@@ -132,13 +183,13 @@ fields from spans, and encode/decode Huffman with packed pair/12-bit tables.
 Measured with `/usr/bin/time -f %M` on one bundle pass by
 `tests/bench/run_bench.py`:
 
-| tool | round 1 peak RSS (KB) | round 2 peak RSS (KB) | round 3 peak RSS (KB) |
-| --- | ---: | ---: | ---: |
-| nghttp2 -O3 | 1872 | 1872 | 1860 |
-| nghttp2 native | 1872 | 1808 | 2000 |
-| hidi | 3440 | 3660 | 3688 |
-| anhttp2 native | 320004 | 12788 | 12788 |
-| anhttp2 baseline | 320920 | 12688 | 12664 |
+| tool | round 1 peak RSS (KB) | round 2 peak RSS (KB) | round 3 peak RSS (KB) | round 4 peak RSS (KB) |
+| --- | ---: | ---: | ---: | ---: |
+| nghttp2 -O3 | 1872 | 1872 | 1860 | 1984 |
+| nghttp2 native | 1872 | 1808 | 2000 | 1988 |
+| hidi | 3440 | 3660 | 3688 | 3824 |
+| anhttp2 native | 320004 | 12788 | 12788 | 12852 |
+| anhttp2 baseline | 320920 | 12688 | 12664 | 12844 |
 
 Round-1 RSS was dominated by per-header `str.slice`/`str.pin` allocations that
 the runtime retained across the tens of thousands of benchmark iterations. The
@@ -147,17 +198,37 @@ expose header bytes as zero-copy string views, and drop transient lookup
 strings. `huffman_decode` also allocates an exact-sized output string instead of
 retaining a 2x-capacity buffer.
 
-Round 3 keeps peak RSS at the round-2 level despite the connection header
-span vector growing from 2 to 4 words per header: lazy spans remove the
-per-feed copied dynamic-header body (~800 KB per request_stream connection in
-round 2), while the block cache and static/literal class caches add only a few
-hundred bytes per connection and are freed with the decoder/connection. The
-remaining ~12.8 MB is mostly the immutable `huffman_decode` workload output:
+Round 4 keeps peak RSS at the round-2/3 level (repeated `anhttp2` runs measure
+12.5-12.9 MB, i.e. allocator/layout noise around the same retained data). The
+connection header span vector grows geometrically, lazy spans remove the
+per-feed copied dynamic-header body, and the block/class caches are small and
+freed with the decoder/connection. The remaining ~12.8 MB is mostly the
+immutable `huffman_decode` workload output:
 2,020 calls x 4,096-byte decoded strings (~8.3 MB) are retained because AnLang
 strings have no explicit free/reset operation; the rest is runtime/allocator
 overhead and the benchmark bundle. Per-connection live state stays in the KB
 range (header/event/stream records are small `u32` vectors, dynamic tables are
 bounded by the configured table size).
+
+## Target status (round 4)
+
+- **vs nghttp2**: **9/9 workloads >= 1.3x** (median ratios 1.72x-4.61x;
+  `hpack_encode_100` improved from 1.26x to 1.79x).
+- **vs hidi**: 8/9 workloads >= 1.3x (`hpack_decode_browser` 1.47x,
+  `hpack_decode_100` 2.23x, `hpack_encode_browser` 2.35x,
+  `hpack_encode_100` 1.88x, `huffman_decode` 1.32x, `frame_parse_small` 4.74x,
+  `request_stream` 1.68x, `headers_block` 1.73x). `data_16k` is **1.03x**:
+  after the unchecked conversion and the 512-byte SIMD sweep both engines are
+  at the same unaligned-load floor; interleaved single-workload runs put
+  anhttp2 within ~1% of hidi (sometimes faster). Reaching >= 1.2x here needs
+  new toolchain primitives (see below), not a harness change.
+- **Stage 1** (>= 1.2x nghttp2 everywhere, within +-5% of hidi or faster):
+  **met** (all nghttp2 ratios >= 1.72x; `data_16k` is within ~3% of hidi and
+  ~1% in isolated runs). **Stage 2** (>= 1.2x hidi everywhere and lower peak
+  RSS than both references): **not reached** because `data_16k` is 1.03x hidi
+  and peak RSS (~12.8 MB) is dominated by the immutable ~8.3 MB of retained
+  `huffman_decode` result strings (runtime has no string free/reset primitive),
+  above hidi (3.8 MB) and nghttp2 (2.0 MB).
 
 ## Target status (round 3)
 
@@ -205,20 +276,24 @@ bounded by the configured table size).
    the sweep can align to 32/64-byte boundaries, or an unchecked 128-byte
    checksum/sweep helper; with the current 32-byte primitives both engines are
    at the same L1 unaligned-load throughput floor.
-2. **`request_stream` remaining Ir (24.55M per 6,000 requests, down from 53.16M)**:
-   callgrind now attributes (self Ir) `conn_decode_block` ~8.26M (the per-header
-   compiled header-list validator loop and stream/event state), `hpack_dec_decode_into`
-   ~5.52M (block-cache hit replay of 15 span/class records plus literal body
-   append/checksum checks), `conn_feed` ~3.17M, memcpy ~2.30M (literal body and
-   cache buffers), `st_add` ~1.32M, `ev_push` ~1.08M, `conn_headers_begin`
-   ~0.62M. The toolchain checkout advertises `vec.get_u32_unchecked` /
-   `vec.set_u32_unchecked` / `vec.append_u32_4_unchecked` and unchecked `str`
-   byte/load primitives, but in the current compiler using them inside
-   if-expression branches emits malformed LLVM IR (PHI predecessor mismatch,
-   crashing clang/LLVM SimplifyCFG), so the library keeps the checked forms;
-   fixing that lowering (and exposing `vec.get_u32` batches) would remove the
-   remaining bounds checks in the validator and span replay.
-3. **RSS**: the 8.3 MB floor is 2,020 x 4,096-byte immutable `huffman_decode`
+2. **`request_stream` remaining Ir (17.21M total for the same callgrind bench
+   entry, down from 24.34M in round 3; measured output 406.6 ns/op)**:
+   callgrind attributes (self Ir) `conn_decode_block` ~5.90M (validator loop
+   over cached header classes and stream/event state), `hpack_dec_decode_into`
+   ~3.28M (block-cache replay of 15 span/class records), `conn_feed` ~2.42M,
+   startup bundle read/memcpy ~2.09M, `st_add` ~1.11M, `conn_headers_begin`
+   ~0.44M, `ev_push` ~0.39M, `huffman_decode_append` ~0.11M. The remaining
+   cost is mostly per-header validation/state work and cache replay; further
+   reductions would benefit from unchecked `bytes` append/len-update primitives
+   and a way to write multiple header-span records with fewer handle checks.
+3. **Decode-loop Ir**: `huffman_decode_append` still accounts for ~58% of
+   `hpack_decode_100` / `hpack_decode_browser` and ~48% of `headers_block`
+   `Ir`; the 12-bit table already emits two symbols in ~84% of lookups, and a
+   13-bit table only reduces lookups ~5% while doubling the table footprint.
+   Unchecked `bytes` append/len-update primitives (or a raw output-pointer API)
+   would remove the per-symbol handle/capacity checks that remain in the
+   inlined append path.
+4. **RSS**: the 8.3 MB floor is 2,020 x 4,096-byte immutable `huffman_decode`
    result strings retained by the AnLang runtime. Reaching lower RSS requires a
    runtime `str.free`/refcount or arena-reset primitive, or a benchmark-compatible
    decode-into-caller-buffer API (the public `huffman_decode` API returns a
