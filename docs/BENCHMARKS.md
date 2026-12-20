@@ -89,7 +89,7 @@ be within +-5% of hidi or faster. Second-stage target: >= 1.2x faster than hidi
 and lower peak RSS/per-connection memory.
 
 Current baseline: **neither stage is reached yet**. Ratios nghttp2/anhttp2 and
-hidi/anhttp2 are above 1.0 only for `frame_parse_small` vs hidi (1.22x); all
+hidi/anhttp2 are above 1.0 only for `frame_parse_small` vs hidi (1.15x); all
 other workloads are slower than both references. This is the honest first-round
 baseline, not a final result. Identified gaps to address in follow-up rounds:
 
