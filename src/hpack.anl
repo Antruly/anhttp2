@@ -1437,21 +1437,39 @@
         (let an (bytes.append_str hb s))
         (drop an))
       (do
-        (let scr (call hp_scratch_h h))
-        (let tr (bytes.truncate scr (const u64 0)))
-        (drop tr)
-        (let hok (call huffman_encode_append scr s (const u64 0) n))
-        (let hl (bytes.len scr))
-        (if (and hok (lt hl n))
+        (let start (bytes.len hb))
+        (let p0 (bytes.append_u8 hb (const u32 128)))
+        (drop p0)
+        (let hok (call huffman_encode_append hb s (const u64 0) n))
+        (let hl (sub (bytes.len hb) (add start (const u64 1))))
+        (if (and hok (and (lt hl n) (lt hl (const u64 127))))
           (do
-            (call hp_enc_int_append hb hl (const u64 7) (const u32 128))
-            (let sv (bytes.as_string scr (const u64 0) hl))
-            (let ah (bytes.append_str hb sv))
-            (drop ah))
+            (let ps (bytes.set_u8 hb start (cast wrap u32 (bor (const u64 128) hl))))
+            (drop ps))
           (do
-            (call hp_enc_int_append hb n (const u64 7) (const u32 0))
-            (let ar (bytes.append_str hb s))
-            (drop ar)))))
+            (let tr0 (bytes.truncate hb start))
+            (drop tr0)
+            (if hok
+              (do
+                (let scr (call hp_scratch_h h))
+                (let tr (bytes.truncate scr (const u64 0)))
+                (drop tr)
+                (let hok2 (call huffman_encode_append scr s (const u64 0) n))
+                (let hl2 (bytes.len scr))
+                (if (and hok2 (lt hl2 n))
+                  (do
+                    (call hp_enc_int_append hb hl2 (const u64 7) (const u32 128))
+                    (let sv (bytes.as_string scr (const u64 0) hl2))
+                    (let ah (bytes.append_str hb sv))
+                    (drop ah))
+                  (do
+                    (call hp_enc_int_append hb n (const u64 7) (const u32 0))
+                    (let ar (bytes.append_str hb s))
+                    (drop ar))))
+              (do
+                (call hp_enc_int_append hb n (const u64 7) (const u32 0))
+                (let ar2 (bytes.append_str hb s))
+                (drop ar2)))))))
     (return (const unit)))
 
   (fn hpack_enc_encode
