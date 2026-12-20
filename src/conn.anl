@@ -227,18 +227,6 @@
     (ret unit)
     (effects alloc)
     (let hv (call cget_handle h (const u64 28)))
-    (let n (shr (vec.len_u32 hv) (const u64 2)))
-    (let i (const u64 0))
-    (while (lt i n)
-      (do
-        (let base (shl i (const u64 2)))
-        (let l0 (vec.get_u32 hv base (const u32 0)))
-        (let h0 (vec.get_u32 hv (add base (const u64 1)) (const u32 0)))
-        (str.unpin (call handle_from l0 h0))
-        (let l1 (vec.get_u32 hv (add base (const u64 2)) (const u32 0)))
-        (let h1 (vec.get_u32 hv (add base (const u64 3)) (const u32 0)))
-        (str.unpin (call handle_from l1 h1))
-        (set i (add i (const u64 1)))))
     (vec.clear_u32 hv)
     (return (const unit)))
 
@@ -255,7 +243,7 @@
       (do
         (let base (mul i stride))
         (let pinned (vec.get_u32 ev (add base (const u64 9)) (const u32 0)))
-        (if (eq pinned (const u32 1))
+        (if (or (eq pinned (const u32 1)) (eq pinned (const u32 2)))
           (do
             (let l0 (vec.get_u32 ev (add base (const u64 10)) (const u32 0)))
             (let h0 (vec.get_u32 ev (add base (const u64 11)) (const u32 0)))
@@ -539,27 +527,37 @@
     (let b (call ev_get h i (const u64 13)))
     (return (bor (cast wrap u64 a) (shl (cast wrap u64 b) (const u64 32)))))
 
+  (fn conn_ev_hdr_body
+    (params (h i64) (i u64))
+    (ret string)
+    (effects alloc)
+    (let lo (call ev_get h i (const u64 10)))
+    (let hi (call ev_get h i (const u64 11)))
+    (return (str.pinned (call handle_from lo hi))))
+
   (fn conn_ev_hdr_name
     (params (h i64) (i u64) (j u64))
     (ret string)
     (effects alloc)
+    (let body (call conn_ev_hdr_body h i))
     (let hv (call cget_handle h (const u64 28)))
     (let hs (call conn_ev_hdr_start h i))
     (let pos (mul (add hs j) (const u64 4)))
-    (let lo (vec.get_u32 hv pos (const u32 0)))
-    (let hi (vec.get_u32 hv (add pos (const u64 1)) (const u32 0)))
-    (return (str.pinned (call handle_from lo hi))))
+    (let off (cast wrap u64 (vec.get_u32 hv pos (const u32 0))))
+    (let len (cast wrap u64 (vec.get_u32 hv (add pos (const u64 1)) (const u32 0))))
+    (return (str.slice body off len)))
 
   (fn conn_ev_hdr_value
     (params (h i64) (i u64) (j u64))
     (ret string)
     (effects alloc)
+    (let body (call conn_ev_hdr_body h i))
     (let hv (call cget_handle h (const u64 28)))
     (let hs (call conn_ev_hdr_start h i))
     (let pos (mul (add hs j) (const u64 4)))
-    (let lo (vec.get_u32 hv (add pos (const u64 2)) (const u32 0)))
-    (let hi (vec.get_u32 hv (add pos (const u64 3)) (const u32 0)))
-    (return (str.pinned (call handle_from lo hi))))
+    (let off (cast wrap u64 (vec.get_u32 hv (add pos (const u64 2)) (const u32 0))))
+    (let len (cast wrap u64 (vec.get_u32 hv (add pos (const u64 3)) (const u32 0))))
+    (return (str.slice body off len)))
 
   (fn conn_ev_setting_count
     (params (h i64) (i u64))
@@ -716,22 +714,18 @@
         (call conn_ev_stream_error h target (call err_protocol))
         (return (const u64 0)))
       (do))
-    ;; Append pinned name/value pairs into the header table.
+    ;; Pin the header body pool once and copy span offsets into the table.
     (let hv (call cget_handle h (const u64 28)))
     (let hstart (call div_stride (vec.len_u32 hv) (const u64 4)))
     (let j (const u64 0))
     (while (lt j hc)
       (do
-        (let nm (call hdr_name body spans j))
-        (let vl (call hdr_value body spans j))
-        (let pn (str.pin nm))
-        (let pv (str.pin vl))
-        (let r0 (vec.push_u32 hv (call handle_to_lo pn)))
-        (let r1 (vec.push_u32 hv (call handle_to_hi pn)))
-        (let r2 (vec.push_u32 hv (call handle_to_lo pv)))
-        (let r3 (vec.push_u32 hv (call handle_to_hi pv)))
-        (drop nm) (drop vl)
-        (drop r0) (drop r1) (drop r2) (drop r3)
+        (let src (shl j (const u64 2)))
+        (let p1 (vec.push_u32 hv (vec.get_u32 spans src (const u32 0))))
+        (let p2 (vec.push_u32 hv (vec.get_u32 spans (add src (const u64 1)) (const u32 0))))
+        (let p3 (vec.push_u32 hv (vec.get_u32 spans (add src (const u64 2)) (const u32 0))))
+        (let p4 (vec.push_u32 hv (vec.get_u32 spans (add src (const u64 3)) (const u32 0))))
+        (drop p1) (drop p2) (drop p3) (drop p4)
         (set j (add j (const u64 1)))))
     ;; Store content-length on the target stream.
     (let slot (call st_find h target))
@@ -749,17 +743,20 @@
         (let seen (call st_get h slot (const u64 9)))
         (call st_set h slot (const u64 9) (add seen (const u32 1))))
       (do))
+    ;; Emit the event, pinning the shared body pool once for header accessors.
+    (let pbody (str.pin body))
+    (let pblo (call handle_to_lo pbody))
+    (let pbhi (call handle_to_hi pbody))
     (drop body)
-    ;; Emit the event.
     (if (ne promised (const u64 0))
       (do
         (call ev_push h (call ev_push_promise) ev_stream raw_flags
           (const u64 0) (const u64 0) promised (const u64 0) (const u64 0)
-          (const u64 0) (const u32 0) (const u32 0) hstart hc))
+          (const u64 2) pblo pbhi hstart hc))
       (do
         (call ev_push h (call ev_headers) ev_stream raw_flags
           (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0)
-          (const u64 0) (const u32 0) (const u32 0) hstart hc)))
+          (const u64 2) pblo pbhi hstart hc)))
     ;; State transition and end-stream content-length check.
     (if (ne slot (const u64 18446744073709551615))
       (do

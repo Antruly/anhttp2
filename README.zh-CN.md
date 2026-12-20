@@ -125,7 +125,7 @@ PROTOCOL_ERROR。
 
 首轮基线（15 轮交替、`taskset -c 0`）见
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。当前大多数负载仍慢于 nghttp2/hidi
-（nghttp2/anhttp2 多在 0.24x-0.68x；frame_parse_small 对 hidi 1.34x），
+（nghttp2/anhttp2 多在 0.25x-0.76x；frame_parse_small 对 hidi 1.22x），
 **第一/第二阶段性能目标均未达到**。已记录瓶颈与后续优化方向（HPACK 编码器线性
 查找与字符串切片、逐字段事件 push、标量 Huffman nibble 循环、基准循环分配
 驻留导致的峰值 RSS）。未通过更换负载或口径隐藏差距。

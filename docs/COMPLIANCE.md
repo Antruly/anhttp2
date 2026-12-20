@@ -93,9 +93,9 @@ dynamic table size in bytes:
 - nghttp2 1.72.0 (public `nghttp2_hd_inflate_hd3` / `nghttp2_hd_inflate_end_headers`):
   **1717/1717 match**.
 - hidi + hpack 1.2.2 (`hpack::decoder`): **1714/1717 match**; the 3 differences
-  are malformed Huffman/coding sequences that hpack 1.2.2 accepts (it does not
-  validate Huffman trailing padding/EOS the same way) and that anhttp2 and
-  nghttp2 reject per RFC 7541 5.2.
+  are malformed blocks where hpack 1.2.2 accepts a dynamic table size update
+  after header representations or otherwise lenient coding; anhttp2 and
+  nghttp2 reject them per RFC 7541 3.1/4.2.
 - Encoder round-trip: 600/600 random header lists encoded by anhttp2 decode
   identically through nghttp2 and hidi.
 - RFC 7541 Appendix C.1-C.4 byte-exact encode/decode assertions live in

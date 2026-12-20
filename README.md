@@ -163,8 +163,8 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 
 The first-round baseline (15 alternating rounds, `taskset -c 0`) is recorded in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md). It is slower than nghttp2/hidi on most
-workloads (nghttp2/anhttp2 ratios 0.24x-0.68x except 0.79x Huffman, and
-frame_parse_small 1.34x vs hidi); **neither performance stage is reached yet**.
+workloads (nghttp2/anhttp2 ratios 0.25x-0.76x except, and
+frame_parse_small 1.22x vs hidi); **neither performance stage is reached yet**.
 The documented bottlenecks (HPACK encoder linear searches and string slices,
 per-event `vec.push_u32` calls, scalar Huffman nibble loop, and benchmark-loop
 allocation retention in peak RSS) are the follow-up optimization work. No

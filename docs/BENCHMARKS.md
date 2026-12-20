@@ -53,25 +53,25 @@ Notes on口径 (methodology):
 
 | workload | nghttp2 -O3 (ns) | nghttp2 native (ns) | hidi (ns) | anhttp2 native (ns) | anhttp2 baseline (ns) | nghttp2/anhttp2 | hidi/anhttp2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| hpack_decode_browser | 3741.4 | 3821.0 | 3365.4 | 5520.5 | 5209.3 | 0.68x | 0.61x |
-| hpack_decode_100 | 22642.5 | 23285.3 | 25566.0 | 36511.3 | 36002.5 | 0.62x | 0.70x |
-| hpack_encode_browser | 459.5 | 472.6 | 462.7 | 1838.0 | 1882.7 | 0.25x | 0.25x |
-| hpack_encode_100 | 17162.8 | 17178.9 | 18634.0 | 57005.7 | 58565.2 | 0.30x | 0.33x |
-| huffman_decode | 16659.2 | 16678.8 | 13190.2 | 21174.2 | 20570.2 | 0.79x | 0.62x |
-| frame_parse_small | 10.0 | 9.4 | 22.7 | 17.0 | 16.9 | 0.59x | 1.34x |
-| data_16k | 466.1 | 319.8 | 200.6 | 692.1 | 974.7 | 0.67x | 0.29x |
-| request_stream | 1383.9 | 1378.5 | 523.0 | 5729.6 | 5774.6 | 0.24x | 0.09x |
-| headers_block | 29996.9 | 30020.0 | 28154.9 | 49698.6 | 49374.6 | 0.60x | 0.57x |
+| hpack_decode_browser | 3871.6 | 3867.5 | 3341.1 | 5466.0 | 5202.2 | 0.71x | 0.61x |
+| hpack_decode_100 | 23233.3 | 23210.8 | 25548.3 | 37364.1 | 36779.6 | 0.62x | 0.68x |
+| hpack_encode_browser | 480.9 | 477.8 | 466.7 | 1939.4 | 1916.5 | 0.25x | 0.24x |
+| hpack_encode_100 | 17382.2 | 17390.1 | 18292.6 | 60116.6 | 60677.0 | 0.29x | 0.30x |
+| huffman_decode | 16783.5 | 16884.8 | 12789.7 | 22064.1 | 21463.2 | 0.76x | 0.58x |
+| frame_parse_small | 10.5 | 10.0 | 22.0 | 18.0 | 17.2 | 0.58x | 1.22x |
+| data_16k | 479.3 | 320.0 | 195.8 | 736.3 | 1008.3 | 0.65x | 0.27x |
+| request_stream | 1395.1 | 1402.3 | 515.6 | 5452.9 | 5843.1 | 0.26x | 0.09x |
+| headers_block | 30058.6 | 30142.6 | 27435.5 | 49970.3 | 51012.2 | 0.60x | 0.55x |
 
 Peak RSS measured with `/usr/bin/time -f %M` on one bundle pass:
 
 | tool | peak RSS (KB) |
 | --- | ---: |
 | nghttp2 -O3 | 1996 |
-| nghttp2 native | 1872 |
-| hidi | 3448 |
-| anhttp2 native | 320744 |
-| anhttp2 baseline | 321240 |
+| nghttp2 native | 2060 |
+| hidi | 3632 |
+| anhttp2 native | 320276 |
+| anhttp2 baseline | 320916 |
 
 The anhttp2 RSS figure is dominated by the benchmark loop running tens of
 thousands of decode/encode iterations in one process and the AnLang runtime
@@ -89,7 +89,7 @@ be within +-5% of hidi or faster. Second-stage target: >= 1.2x faster than hidi
 and lower peak RSS/per-connection memory.
 
 Current baseline: **neither stage is reached yet**. Ratios nghttp2/anhttp2 and
-hidi/anhttp2 are above 1.0 only for `frame_parse_small` vs hidi (1.34x); all
+hidi/anhttp2 are above 1.0 only for `frame_parse_small` vs hidi (1.22x); all
 other workloads are slower than both references. This is the honest first-round
 baseline, not a final result. Identified gaps to address in follow-up rounds:
 
@@ -103,7 +103,7 @@ baseline, not a final result. Identified gaps to address in follow-up rounds:
    allocation for static lookups, repeated pin of every name/value, and fresh
    decoder allocation per iteration. Reusing a decoder across blocks and
    avoiding copies for static table entries would cut most of the gap.
-3. **Connection request_stream** (0.24x vs nghttp2, 0.09x vs hidi): event
+3. **Connection request_stream** (0.26x vs nghttp2, 0.09x vs hidi): event
    emission uses 16 individual `vec.push_u32` calls, header events pin every
    name/value separately, and header semantic validation is performed in lots
    of small `.anl` calls. Batch event pushes (`vec.append_u32_6`/`append5`),
