@@ -27,15 +27,15 @@
           hdr_count hdr_name hdr_value
           hp_err_list_size hp_status_error))
   (import "frame.anl" (only frame_parse_role))
+  (import "tables.anl" (only static_data))
   (import "hpack.anl"
     (only hpack_dec_new hpack_dec_free hpack_dec_decode hpack_dec_decode_into
-          hpack_dec_set_max_table_size hpack_dec_set_max_header_list_size))
+          hpack_dec_set_max_table_size hpack_dec_set_max_header_list_size
+          hpack_dec_enable_meta hpack_dec_store_view hpack_dec_release_pins
+          hpack_dec_take_prevalid))
   (import "http.anl"
-    (only http_validate_request http_validate_response
-          http_validate_trailer http_content_length
-          http_validate_request_from http_validate_request_info_from http_validate_request_fast
-          http_validate_response_from http_validate_trailer_from
-          http_content_length_from span_value_valid))
+    (only http_validate_request_lazy http_validate_response_lazy
+          http_validate_trailer_lazy http_content_length_lazy))
 
   ;; ------------------------------------------------------------------
   ;; Connection state layout in a std.vec u32 handle h:
@@ -186,6 +186,7 @@
     (let nls (if (eq role (call role_client)) (const u64 1) (const u64 2)))
     (call cset h (const u64 12) (cast wrap u32 nls))
     (let dec (call hpack_dec_new (const u64 4096)))
+    (call hpack_dec_enable_meta dec)
     (call cset_handle h (const u64 22) dec)
     (call hpack_dec_set_max_header_list_size dec max_header_list_size)
     (let streams (vec.new_u32 (const u64 48)))
@@ -247,6 +248,8 @@
     (params (h i64))
     (ret unit)
     (effects alloc)
+    (let decp (call cget_handle h (const u64 22)))
+    (call hpack_dec_release_pins decp)
     (let ev (call cget_handle h (const u64 26)))
     (let n (vec.len_u32 ev))
     (let stride (const u64 16))
@@ -726,7 +729,7 @@
     (effects alloc)
     (let hv (call cget_handle h (const u64 28)))
     (let hs (call conn_ev_hdr_start h i))
-    (let pos (mul (add hs j) (const u64 2)))
+    (let pos (shl (add hs j) (const u64 2)))
     (let pw (vec.get_u32 hv pos (const u32 0)))
     (let len (const u64 0))
     (if (eq (band pw (const u32 2147483648)) (const u32 0))
@@ -735,9 +738,19 @@
         (let ovh (call cget_handle h (const u64 52)))
         (let ovi (cast wrap u64 (band pw (const u32 2147483647))))
         (set len (cast wrap u64 (vec.get_u32 ovh (shl ovi (const u64 1)) (const u32 0))))))
-    (let off (cast wrap u64 (vec.get_u32 hv (add pos (const u64 1)) (const u32 0))))
-    (let bh (call cget_handle h (const u64 40)))
-    (return (bytes.as_string bh off len)))
+    (let lw (vec.get_u32 hv (add pos (const u64 1)) (const u32 0)))
+    (let src (shr lw (const u32 30)))
+    (let off (cast wrap u64 (band lw (const u32 1073741823))))
+    (let view "")
+    (if (eq src (const u32 0))
+      (do
+        (let bh (call cget_handle h (const u64 40)))
+        (set view (bytes.as_string bh (const u64 0) (bytes.len bh))))
+      (do
+        (if (eq src (const u32 1))
+          (do (set view (call static_data)))
+          (do (set view (call hpack_dec_store_view (call cget_handle h (const u64 22))))))))
+    (return (str.slice view off len)))
 
   (fn conn_ev_hdr_value
     (params (h i64) (i u64) (j u64))
@@ -745,7 +758,7 @@
     (effects alloc)
     (let hv (call cget_handle h (const u64 28)))
     (let hs (call conn_ev_hdr_start h i))
-    (let pos (mul (add hs j) (const u64 2)))
+    (let pos (shl (add hs j) (const u64 2)))
     (let pw (vec.get_u32 hv pos (const u32 0)))
     (let nlen (const u64 0))
     (let vlen (const u64 0))
@@ -759,9 +772,19 @@
         (let ovp2 (shl ovi2 (const u64 1)))
         (set nlen (cast wrap u64 (vec.get_u32 ovh2 ovp2 (const u32 0))))
         (set vlen (cast wrap u64 (vec.get_u32 ovh2 (add ovp2 (const u64 1)) (const u32 0))))))
-    (let off (cast wrap u64 (vec.get_u32 hv (add pos (const u64 1)) (const u32 0))))
-    (let bh (call cget_handle h (const u64 40)))
-    (return (bytes.as_string bh (add off nlen) vlen)))
+    (let lw (vec.get_u32 hv (add pos (const u64 1)) (const u32 0)))
+    (let src (shr lw (const u32 30)))
+    (let off (cast wrap u64 (band lw (const u32 1073741823))))
+    (let view "")
+    (if (eq src (const u32 0))
+      (do
+        (let bh (call cget_handle h (const u64 40)))
+        (set view (bytes.as_string bh (const u64 0) (bytes.len bh))))
+      (do
+        (if (eq src (const u32 1))
+          (do (set view (call static_data)))
+          (do (set view (call hpack_dec_store_view (call cget_handle h (const u64 22))))))))
+    (return (str.slice view (add off nlen) vlen)))
 
   (fn conn_ev_setting_count
     (params (h i64) (i u64))
@@ -876,11 +899,12 @@
     (let dec (call cget_handle h (const u64 22)))
     (let hv (call cget_handle h (const u64 28)))
     (let ovh (call cget_handle h (const u64 52)))
-    (let hstart (shr (vec.len_u32 hv) (const u64 1)))
+    (let hstart (shr (vec.len_u32 hv) (const u64 2)))
     (let bh0 (call cget_handle h (const u64 40)))
     (let hbase (bytes.len bh0))
+    (let is_req (eq (band meta (const u64 4)) (const u64 4)))
     (let res (call hpack_dec_decode_into dec block (const u64 0) (str.len block) hv bh0 hbase
-               (const bool false) (const bool true) ovh))
+               (const bool false) (const bool true) ovh is_req (const bool true)))
     (let st (get res status))
     (let er (get res err))
     (let hc (get res hdr_count))
@@ -901,31 +925,24 @@
     ;; comment above: if hp_status error branch returns; otherwise continue
     (if (ne (band meta (const u64 1)) (const u64 0))
       (do (drop body) (return (const u64 0))) (do))
-    (let vok (const bool true))
-    (let seglen (sub (bytes.len bh0) hbase))
-    (if (gt seglen (const u64 0))
-      (do
-        (let segbody (bytes.as_string bh0 hbase seglen))
-        (set vok (call span_value_valid segbody (const u64 0) seglen)))
-      (do))
-    (if (not vok)
-      (do
-        (drop body)
-        (call conn_ev_stream_error h target (call err_protocol))
-        (return (const u64 0)))
-      (do))
     (let vres (const i64 0))
     (let clv (cast wrap i64 (const i64 -1)))
-    (if (eq (band meta (const u64 4)) (const u64 4))
+    (let npv (if is_req (call hpack_dec_take_prevalid dec) (const bool false)))
+    (let seglen (if is_req (sub (bytes.len bh0) hbase) (const u64 0)))
+    (let segv (if is_req (bytes.as_string bh0 hbase seglen) ""))
+    (let dynv (call hpack_dec_store_view dec))
+    (if is_req
       (do
-        (let vinfo (call http_validate_request_fast body hv hstart hbase ovh))
+        (let vinfo (call http_validate_request_lazy body hv dynv hstart ovh npv segv seglen))
         (set vres (get vinfo status))
         (set clv (get vinfo err))
         (drop vinfo))
       (do
         (if (eq (band meta (const u64 2)) (const u64 2))
-          (do (set vres (call http_validate_trailer_from body hv hstart)))
-          (do (set vres (call http_validate_response_from body hv hstart))))))
+          (do (set vres (call http_validate_trailer_lazy body hv dynv hstart ovh)))
+          (do (set vres (call http_validate_response_lazy body hv dynv hstart ovh))))))
+    (drop dynv)
+    (drop segv)
     (if (ne vres (const i64 0))
       (do
         (drop body)
@@ -940,9 +957,12 @@
         (if (eq (band meta (const u64 2)) (const u64 0))
           (do
             (let cl1 (const i64 -1))
-            (if (eq (band meta (const u64 4)) (const u64 4))
+            (if is_req
               (do (set cl1 clv))
-              (do (set cl1 (call http_content_length_from body hv hstart))))
+              (do
+                (let dynv2 (call hpack_dec_store_view dec))
+                (set cl1 (call http_content_length_lazy body hv dynv2 hstart ovh))
+                (drop dynv2)))
             (if (ge cl1 (cast wrap i64 (const i64 -1)))
               (do
                 (if (ge cl1 (const i64 0))
