@@ -204,27 +204,32 @@
     (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
     (return (bor (shl a (const u64 8)) b)))
 
+  (fn bswap32
+    (inline)
+    (params (x u32))
+    (ret u32)
+    (effects)
+    (let a (bor (shl (band x (const u32 255)) (const u32 24))
+                (shl (band x (const u32 65280)) (const u32 8))))
+    (let b (bor (shr (band x (const u32 16711680)) (const u32 8))
+                (shr (band x (const u32 4278190080)) (const u32 24))))
+    (return (bor a b)))
+
   (fn be24
     (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
-    (let a (cast wrap u64 (str.byte_at s off)))
-    (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
-    (let c (cast wrap u64 (str.byte_at s (add off (const u64 2)))))
-    (return (bor (bor (shl a (const u64 16)) (shl b (const u64 8))) c)))
+    (let w (call bswap32 (cast wrap u32 (str.load_u32_le s off))))
+    (return (shr (cast wrap u64 w) (const u64 8))))
 
   (fn be32
     (inline)
     (params (s string) (off u64))
     (ret u64)
     (effects)
-    (let a (cast wrap u64 (str.byte_at s off)))
-    (let b (cast wrap u64 (str.byte_at s (add off (const u64 1)))))
-    (let c (cast wrap u64 (str.byte_at s (add off (const u64 2)))))
-    (let d (cast wrap u64 (str.byte_at s (add off (const u64 3)))))
-    (return (bor (bor (shl a (const u64 24)) (shl b (const u64 16)))
-                 (bor (shl c (const u64 8)) d))))
+    (let w (call bswap32 (cast wrap u32 (str.load_u32_le s off))))
+    (return (cast wrap u64 w)))
 
   (fn be64
     (inline)

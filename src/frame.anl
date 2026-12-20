@@ -13,7 +13,7 @@
           fv_incomplete fv_frame fv_conn_error fv_stream_error
           feed_ok feed_more feed_conn_error
           frame_view ser_result
-          be16 be24 be32 be64 udiv urem))
+          be16 be24 be32 be64 bswap32 udiv urem))
 
   ;; ------------------------------------------------------------------
   ;; Constructors for frame_view
@@ -102,6 +102,7 @@
   ;; ------------------------------------------------------------------
 
   (fn validate_settings_payload
+    (inline)
     (doc "Validate a raw SETTINGS payload (length must be a multiple of 6).")
     (params (buf string) (off u64) (length u64) (role u64))
     (ret u64)
@@ -110,8 +111,10 @@
     (let i (const u64 0))
     (while (lt i length)
       (do
-        (let id (call be16 buf (add off i)))
-        (let val (call be32 buf (add (add off i) (const u64 2))))
+        (let p (add off i))
+        (let w0 (call bswap32 (cast wrap u32 (str.load_u32_le buf p))))
+        (let id (shr (cast wrap u64 w0) (const u64 16)))
+        (let val (cast wrap u64 (call bswap32 (cast wrap u32 (str.load_u32_le buf (add p (const u64 2)))))))
         (let code (const u64 0))
         (if (eq id (call set_enable_push))
           (do
@@ -145,6 +148,7 @@
     (return (call validate_settings_payload buf off length role)))
 
   (fn parse_data
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64) (is_padded bool))
     (ret frame_view)
@@ -165,6 +169,7 @@
         (return (call fv_basic (call ft_data) flags stream flen poff plen poff plen (const u64 0))))))
 
   (fn parse_headers
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64) (is_padded bool))
     (ret frame_view)
@@ -221,6 +226,7 @@
                   (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))))
 
   (fn parse_priority
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64))
     (ret frame_view)
@@ -241,6 +247,7 @@
               (const u64 0) (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
 
   (fn parse_rst
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64))
     (ret frame_view)
@@ -256,6 +263,7 @@
               rst_code (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
 
   (fn parse_settings
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64) (role u64))
     (ret frame_view)
@@ -280,6 +288,7 @@
               (call udiv plen (const u64 6)))))
 
   (fn parse_push
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64) (is_padded bool))
     (ret frame_view)
@@ -310,6 +319,7 @@
               (const u64 0) (const u64 0) promised_pp (const u64 0) (const u64 0))))
 
   (fn parse_ping
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64))
     (ret frame_view)
@@ -325,6 +335,7 @@
               (const u64 0) (const u64 0) (const u64 0) ping_op (const u64 0))))
 
   (fn parse_goaway
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64))
     (ret frame_view)
@@ -342,6 +353,7 @@
               goaway_code last_st (const u64 0) (const u64 0) (const u64 0))))
 
   (fn parse_window_update
+    (inline)
     (params (buf string) (poff u64) (plen u64) (flen u64)
             (flags u64) (stream u64))
     (ret frame_view)
@@ -361,6 +373,7 @@
               inc_wu (const u64 0) (const u64 0) (const u64 0) (const u64 0))))
 
   (fn parse_continuation
+    (inline)
     (params (poff u64) (plen u64) (flen u64) (flags u64) (stream u64))
     (ret frame_view)
     (effects)
@@ -369,6 +382,7 @@
     (return (call fv_basic (call ft_continuation) flags stream flen poff plen poff plen (const u64 0))))
 
   (fn frame_parse_role
+    (inline)
     (doc "Parse the frame at buf[off..off+len] for a receiver with the given role (0 client, 1 server).")
     (params (buf string) (off u64) (len u64) (max_frame_size u64) (role u64))
     (ret frame_view)
@@ -389,30 +403,33 @@
       (do (return (call fv_inc need))) (do))
     (let poff (add start (const u64 9)))
     (let is_padded (ne (band flags (call flag_padded)) (const u64 0)))
-    (if (eq ftype (call ft_data))
-      (do (return (call parse_data buf poff flen flen flags stream is_padded))) (do))
-    (if (eq ftype (call ft_headers))
-      (do (return (call parse_headers buf poff flen flen flags stream is_padded))) (do))
-    (if (eq ftype (call ft_priority))
-      (do (return (call parse_priority buf poff flen flen flags stream))) (do))
-    (if (eq ftype (call ft_rst_stream))
-      (do (return (call parse_rst buf poff flen flen flags stream))) (do))
-    (if (eq ftype (call ft_settings))
-      (do (return (call parse_settings buf poff flen flen flags stream role))) (do))
-    (if (eq ftype (call ft_push_promise))
-      (do (return (call parse_push buf poff flen flen flags stream is_padded))) (do))
-    (if (eq ftype (call ft_ping))
-      (do (return (call parse_ping buf poff flen flen flags stream))) (do))
-    (if (eq ftype (call ft_goaway))
-      (do (return (call parse_goaway buf poff flen flen flags stream))) (do))
-    (if (eq ftype (call ft_window_update))
-      (do (return (call parse_window_update buf poff flen flen flags stream))) (do))
-    (if (eq ftype (call ft_continuation))
-      (do (return (call parse_continuation poff flen flen flags stream))) (do))
+    (if (lt ftype (const u64 5))
+      (do
+        (if (eq ftype (const u64 0))
+          (do (return (call parse_data buf poff flen flen flags stream is_padded))) (do))
+        (if (eq ftype (const u64 1))
+          (do (return (call parse_headers buf poff flen flen flags stream is_padded))) (do))
+        (if (eq ftype (const u64 2))
+          (do (return (call parse_priority buf poff flen flen flags stream))) (do))
+        (if (eq ftype (const u64 3))
+          (do (return (call parse_rst buf poff flen flen flags stream))) (do))
+        (return (call parse_settings buf poff flen flen flags stream role)))
+      (do
+        (if (eq ftype (const u64 5))
+          (do (return (call parse_push buf poff flen flen flags stream is_padded))) (do))
+        (if (eq ftype (const u64 6))
+          (do (return (call parse_ping buf poff flen flen flags stream))) (do))
+        (if (eq ftype (const u64 7))
+          (do (return (call parse_goaway buf poff flen flen flags stream))) (do))
+        (if (eq ftype (const u64 8))
+          (do (return (call parse_window_update buf poff flen flen flags stream))) (do))
+        (if (eq ftype (const u64 9))
+          (do (return (call parse_continuation poff flen flen flags stream))) (do))))
     (return (call fv_basic ftype flags stream flen poff flen poff flen (const u64 0))))
 
 
   (fn frame_parse
+    (inline)
     (doc "Parse a frame for a server receiver (see frame_parse_role).")
     (params (buf string) (off u64) (len u64) (max_frame_size u64))
     (ret frame_view)

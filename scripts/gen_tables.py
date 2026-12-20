@@ -54,6 +54,39 @@ def parse_static():
     return bytes(data), bytes(meta)
 
 
+def hp_hash(data: bytes) -> int:
+    n = len(data)
+    b0 = data[0] if n > 0 else 0
+    bl = data[n - 1] if n > 0 else 0
+    x = (n * 2654435761 + b0 * 16777619 + bl * 374761393) & 0xFFFFFFFF
+    return (x ^ (x >> 13)) & 0xFFFFFFFF
+
+
+def build_static_slots(data: bytes, meta: bytes):
+    entries = []
+    for i in range(61):
+        noff, nlen, voff, vlen = struct.unpack_from("<HHHH", meta, i * 8)
+        entries.append((data[noff:noff + nlen], data[voff:voff + vlen]))
+    exact = bytearray(512)
+    for idx, (name, value) in enumerate(entries, 1):
+        x = (hp_hash(name) * 31 + hp_hash(value) * 131 + len(name) * 7 + len(value) * 3) & 0xFFFFFFFF
+        b = (x ^ (x >> 16)) & 511
+        while exact[b] != 0:
+            b = (b + 1) & 511
+        exact[b] = idx
+    name_slots = bytearray(256)
+    seen = set()
+    for idx, (name, value) in enumerate(entries, 1):
+        if name in seen:
+            continue
+        seen.add(name)
+        b = hp_hash(name) & 255
+        while name_slots[b] != 0:
+            b = (b + 1) & 255
+        name_slots[b] = idx
+    return bytes(exact), bytes(name_slots)
+
+
 def parse_huff():
     src = (NG / "nghttp2_hd_huffman_data.c").read_text()
     m = re.search(r"const nghttp2_huff_sym huff_sym_table\[\] = \{(.*?)\};", src, re.S)
@@ -66,25 +99,114 @@ def parse_huff():
     # length cannot be recovered from the aligned code alone).
     sym_bytes = bytearray()
     len_bytes = bytearray()
+    enc_bytes = bytearray()
     for idx, (nb, code) in enumerate(syms):
         assert nb <= 30 and code & ((1 << (32 - nb)) - 1) == 0, (idx, nb, hex(code))
         sym_bytes += struct.pack("<I", code)
         len_bytes.append(nb)
-    m = re.search(r"const nghttp2_huff_decode huff_decode_table\[\]\[16\] = \{(.*?)\n\};", src, re.S)
-    body = m.group(1)
-    entries = re.findall(r"\{\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*\}", body)
-    assert len(entries) == 257 * 16, len(entries)
-    dec = bytearray()
-    for fs, fl, sy in entries:
-        dec += struct.pack("<HBx", int(fs, 16), int(fl, 16))  # low16 fstate, byte2 flags, byte3 sym
-        dec[-1] = int(sy, 16)
-    assert len(dec) == 16448
-    return bytes(sym_bytes), bytes(len_bytes), bytes(dec)
+        lsb = code >> (32 - nb)
+        enc_bytes += struct.pack("<II", lsb, nb)
+    # 128x128 ASCII pair encode table: u32 LE entry = total_bits | (code << 5),
+    # 0 means fall back to two single-symbol steps.
+    pair_bytes = bytearray()
+    for b0 in range(128):
+        nb0 = syms[b0][0]
+        lsb0 = syms[b0][1] >> (32 - nb0)
+        for b1 in range(128):
+            nb1 = syms[b1][0]
+            if nb0 <= 8 and nb1 <= 8:
+                lsb1 = syms[b1][1] >> (32 - nb1)
+                tot = nb0 + nb1
+                code = (lsb0 << nb1) | lsb1
+                ent = tot | (code << 5)
+            else:
+                ent = 0
+            pair_bytes += struct.pack("<I", ent)
+    # 8-bit fast decode table: 256 x u32 LE entries.  bits = low byte
+    # (5..8 for a complete symbol, 0 for a prefix of a longer code);
+    # sym = byte 1.  Every 8-bit prefix is either a complete code or a
+    # prefix of a longer code (the HPACK code tree is complete).
+    children = {}
+    leaf = {}
+    for idx, (nb, code) in enumerate(syms):
+        node = 0
+        for i in range(nb):
+            bit = (code >> (31 - i)) & 1
+            key = (node, bit)
+            if key not in children:
+                children[key] = len(children) + 1
+            node = children[key]
+        leaf[node] = idx
+    fast = bytearray()
+    slow = 0
+    paircount = 0
+    for p in range(4096):
+        node = 0
+        len1 = 0
+        sym1 = 0
+        for i in range(12):
+            bit = (p >> (11 - i)) & 1
+            node = children[(node, bit)]
+            if node in leaf:
+                len1 = i + 1
+                sym1 = leaf[node]
+                break
+        if len1 == 0:
+            slow += 1
+            ent = 0
+        else:
+            assert sym1 < 256, sym1
+            len2 = 0
+            sym2 = 0
+            node2 = 0
+            if len1 < 12:
+                for j in range(len1, 12):
+                    bit = (p >> (11 - j)) & 1
+                    node2 = children[(node2, bit)]
+                    if node2 in leaf:
+                        ls = leaf[node2]
+                        if ls < 256:
+                            sym2 = ls
+                            len2 = j + 1 - len1
+                        break
+            if len2:
+                total = len1 + len2
+                paircount += 1
+                ent = total | (sym1 << 8) | (sym2 << 16) | (1 << 24) | (len1 << 25)
+            else:
+                ent = len1 | (sym1 << 8) | (len1 << 25)
+        fast += struct.pack("<I", ent)
+    assert slow == 4, slow
+    # Canonical long-code decoder metadata: per length 1..30 record
+    # [u32 first_code, u16 count, u16 first_index] (8 bytes); sorted symbol
+    # list (257 bytes, EOS is last at index 256).
+    by_len = {}
+    for idx, (nb, code) in enumerate(syms):
+        by_len.setdefault(nb, []).append((code >> (32 - nb), idx))
+    meta = bytearray()
+    sorted_syms = bytearray()
+    for ln in range(32):
+        lst = sorted(by_len.get(ln, []))
+        if lst:
+            vals = [v for v, _ in lst]
+            assert vals == list(range(vals[0], vals[0] + len(lst))), (ln, vals)
+            first = vals[0]
+            count = len(lst)
+            fidx = len(sorted_syms)
+            sorted_syms += bytes(idx if idx < 256 else 0 for _, idx in lst)
+        else:
+            first = 0
+            count = 0
+            fidx = 0
+        meta += struct.pack("<IHH", first, count, fidx)
+    assert len(sorted_syms) == 257 and sorted_syms[256] == 0
+    return bytes(sym_bytes), bytes(len_bytes), bytes(enc_bytes), bytes(pair_bytes), bytes(fast), bytes(meta), bytes(sorted_syms)
 
 
 def main():
     data, meta = parse_static()
-    sym, symlen, dec = parse_huff()
+    exact_slots, name_slots = build_static_slots(data, meta)
+    sym, symlen, enc, pair, fast, long_meta, long_syms = parse_huff()
     header = b"""(anl 1
   (module anhttp2.tables)
 
@@ -101,23 +223,53 @@ def main():
     (params) (ret string) (effects)
     (return """
     body += lit(meta) + b"))\n\n"
+    body += b"""  (fn static_exact_slots
+    (doc "Open-addressed static exact lookup table: 512 bytes, u8 static index (0 = empty).")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(exact_slots) + b"))\n\n"
+    body += b"""  (fn static_name_slots
+    (doc "Open-addressed static name lookup table: 256 bytes, u8 static index (0 = empty).")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(name_slots) + b"))\n\n"
     body += b"""  (fn huff_sym
     (doc "Huffman encoder table: 257 little-endian u32 MSB-aligned codes (0xFFFF for invalid index).")
     (params) (ret string) (effects)
     (return """
     body += lit(sym) + b"))\n\n"
+    body += b"""  (fn huff_enc
+    (doc "Huffman encoder packed table: 257 x u64 LE entries, low32 = right-aligned code, high32 = bit length.")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(enc) + b"))\n\n"
+    body += b"""  (fn huff_pair
+    (doc "ASCII Huffman pair encode table: 128x128 u32 LE entries (index b0<<7|b1), low 5 bits = total bit length, bits 5..20 = combined code, 0 = fallback.")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(pair) + b"))\n\n"
     body += b"""  (fn huff_len
     (doc "Huffman encoder code lengths: 257 bytes, one per symbol.")
     (params) (ret string) (effects)
     (return """
     body += lit(symlen) + b"))\n\n"
-    body += b"""  (fn huff_dec
-    (doc "Huffman decoder FSA: 257 states x 16 nibbles, 4 bytes per entry: fstate u16, flags u8, sym u8.")
+    body += b"""  (fn huff_fast
+    (doc "Huffman 12-bit decode table: 4096 x u32 LE entries; low byte = bits consumed (0 = long prefix), byte1..2 = symbols, bit24 = two symbols, bits25..31 = first symbol bits.")
     (params) (ret string) (effects)
     (return """
-    body += lit(dec) + b"))\n)\n"
+    body += lit(fast) + b"))\n\n"
+    body += b"""  (fn huff_long_meta
+    (doc "Canonical long-code metadata for lengths 0..31: 8 bytes per length [u32 first_code, u16 count, u16 first_index].")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(long_meta) + b"))\n\n"
+    body += b"""  (fn huff_long_syms
+    (doc "Symbols sorted by (length, code), 257 bytes; index 256 is EOS.")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(long_syms) + b"))\n)\n"
     (ROOT / "src" / "tables.anl").write_bytes(body)
-    print("wrote src/tables.anl", len(data), len(meta), len(sym), len(symlen), len(dec))
+    print("wrote src/tables.anl", len(data), len(meta), len(sym), len(symlen), len(enc), len(pair), len(fast), len(long_meta), len(long_syms))
 
 
 if __name__ == "__main__":
