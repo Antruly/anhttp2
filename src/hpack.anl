@@ -556,6 +556,8 @@
     (let b (cast wrap u64 (str.byte_at block pos)))
     (if (ne (band b (const u64 128)) (const u64 0))
       (do
+        (let r_idx (vec.set_u32 h (const u64 5) (const u32 1)))
+        (drop r_idx)
         (return (call hp_decode_indexed h block pos end hb spans))) (do))
     (if (ne (band b (const u64 64)) (const u64 0))
       (do
@@ -687,6 +689,32 @@
     (call dyn_evict_to_fit h (const u64 0))
     (return (const unit)))
 
+  (fn hpack_enc_set_table_size_now
+    (doc "Set the encoder table limit without emitting a table size update on the next block (for an already-negotiated limit).")
+    (params (h i64) (max_size u64))
+    (ret unit)
+    (effects alloc)
+    (let mt (if (gt max_size (const u64 4294967295)) (const u32 4294967295) (cast wrap u32 max_size)))
+    (let r0 (vec.set_u32 h (const u64 0) mt))
+    (let r1 (vec.set_u32 h (const u64 1) mt))
+    (let r4 (vec.set_u32 h (const u64 4) (const u32 0)))
+    (let r5 (vec.set_u32 h (const u64 5) (const u32 0)))
+    (let r6 (vec.set_u32 h (const u64 6) (const u32 0)))
+    (drop r0) (drop r1) (drop r4) (drop r5) (drop r6)
+    (call dyn_evict_to_fit h (const u64 0))
+    (return (const unit)))
+
+  (fn hpack_enc_set_huffman
+    (doc "Enable or disable Huffman coding for string literals (default enabled).")
+    (params (h i64) (enabled bool))
+    (ret unit)
+    (effects alloc)
+    (let cur (vec.get_u32 h (const u64 7) (const u32 0)))
+    (let nxt (if enabled (band cur (const u32 4294967294)) (bor cur (const u32 1))))
+    (let r (vec.set_u32 h (const u64 7) nxt))
+    (drop r)
+    (return (const unit)))
+
   (fn hp_enc_int_append
     (params (hb i64) (val u64) (prefix_bits u64) (mask u32))
     (ret unit)
@@ -713,12 +741,13 @@
     (return (const unit)))
 
   (fn hp_enc_string_append
-    (params (hb i64) (s string))
+    (params (h i64) (hb i64) (s string))
     (ret unit)
     (effects alloc)
     (let n (str.len s))
     (let hl (call huffman_encoded_len s (const u64 0) n))
-    (if (lt hl n)
+    (let no_huff (ne (band (vec.get_u32 h (const u64 7) (const u32 0)) (const u32 1)) (const u32 0)))
+    (if (and (not no_huff) (lt hl n))
       (do
         (call hp_enc_int_append hb hl (const u64 7) (const u32 128))
         (let hok (call huffman_encode_append hb s (const u64 0) n))
@@ -816,8 +845,8 @@
                   (do (call hp_enc_int_append hb name_idx (const u64 6) (const u32 64)))
                   (do (call hp_enc_int_append hb name_idx (const u64 4) (const u32 0))))
                 (if (eq name_idx (const u64 0))
-                  (do (call hp_enc_string_append hb nm)) (do))
-                (call hp_enc_string_append hb vl)
+                  (do (call hp_enc_string_append h hb nm)) (do))
+                (call hp_enc_string_append h hb vl)
                 (if can_index
                   (do (call dyn_append_entry h nm vl)) (do))))))
         (set i (add i (const u64 1)))))

@@ -255,8 +255,8 @@
     (params (lo u32) (hi u32))
     (ret i64)
     (effects)
-    (let a (shl (cast wrap u64 lo) (const u64 32)))
-    (let b (cast wrap u64 hi))
+    (let a (cast wrap u64 lo))
+    (let b (shl (cast wrap u64 hi) (const u64 32)))
     (return (cast wrap i64 (bor a b))))
 
   ;; Header list accessors: spans vec layout is 4 x u32 per header

@@ -1,0 +1,516 @@
+(anl 1
+  (module anhttp2.http)
+
+  (import "model.anl" (only hdr_count hdr_name hdr_value udiv))
+
+  ;; ------------------------------------------------------------------
+  ;; HTTP/2 message semantic validation (RFC 9113 section 8), modelled on
+  ;; nghttp2_http.c.  All functions return 0 on success and a non-zero HTTP
+  ;; header error otherwise; the connection layer maps that to a stream
+  ;; error of type PROTOCOL_ERROR.
+  ;; ------------------------------------------------------------------
+
+  (fn hv_is_alpha
+    (inline)
+    (params (b u32))
+    (ret bool)
+    (effects)
+    (return (or (and (ge b (const u32 97)) (le b (const u32 122)))
+                (and (ge b (const u32 65)) (le b (const u32 90))))))
+
+  (fn hv_is_digit
+    (inline)
+    (params (b u32))
+    (ret bool)
+    (effects)
+    (return (and (ge b (const u32 48)) (le b (const u32 57)))))
+
+  (fn hv_is_lower
+    (inline)
+    (params (b u32))
+    (ret bool)
+    (effects)
+    (return (and (ge b (const u32 97)) (le b (const u32 122)))))
+
+  (fn hv_is_tchar
+    (params (b u32))
+    (ret bool)
+    (effects)
+    (if (and (ge b (const u32 48)) (le b (const u32 57)))
+      (do (return (const bool true))) (do))
+    (if (or (and (ge b (const u32 97)) (le b (const u32 122)))
+            (and (ge b (const u32 65)) (le b (const u32 90))))
+      (do (return (const bool true))) (do))
+    (let extra "!#$%&'*+-.^_`|~")
+    (let i (const u64 0))
+    (while (lt i (str.len extra))
+      (do
+        (if (eq b (cast wrap u32 (str.byte_at extra i)))
+          (do (return (const bool true))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool false)))
+
+  ;; Header field name validity: nonempty, lowercase token characters.
+  (fn http_name_valid
+    (params (name string))
+    (ret bool)
+    (effects)
+    (let n (str.len name))
+    (if (eq n (const u64 0)) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at name i)))
+        (if (not (call hv_is_tchar b))
+          (do (return (const bool false))) (do))
+        (if (and (ge b (const u32 65)) (le b (const u32 90)))
+          (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  ;; Pseudo header name validity: ':' followed by lowercase token chars.
+  (fn http_pseudo_valid
+    (params (name string))
+    (ret bool)
+    (effects)
+    (let n (str.len name))
+    (if (lt n (const u64 2)) (do (return (const bool false))) (do))
+    (if (ne (str.byte_at name (const u64 0)) (const u8 58))
+      (do (return (const bool false))) (do))
+    (let rest (str.slice name (const u64 1) (sub n (const u64 1))))
+    (return (call http_name_valid rest)))
+
+  ;; RFC 9113 field value: no NUL/CR/LF/control except HTAB, no leading or
+  ;; trailing SP/HTAB.
+  (fn http_value_valid
+    (params (value string))
+    (ret bool)
+    (effects)
+    (let n (str.len value))
+    (if (eq n (const u64 0)) (do (return (const bool true))) (do))
+    (let first (cast wrap u32 (str.byte_at value (const u64 0))))
+    (let last (cast wrap u32 (str.byte_at value (sub n (const u64 1)))))
+    (if (or (or (eq first (const u32 32)) (eq first (const u32 9)))
+            (or (eq last (const u32 32)) (eq last (const u32 9))))
+      (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at value i)))
+        (let ok (or (eq b (const u32 9))
+                 (or (and (ge b (const u32 32)) (le b (const u32 126)))
+                     (ge b (const u32 128)))))
+        (if (not ok) (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  (fn http_eq_ci
+    (params (a string) (lit string))
+    (ret bool)
+    (effects)
+    (let na (str.len a))
+    (let nl (str.len lit))
+    (if (ne na nl) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (while (lt i nl)
+      (do
+        (let x (cast wrap u32 (str.byte_at a i)))
+        (let y (cast wrap u32 (str.byte_at lit i)))
+        (if (and (ge x (const u32 65)) (le x (const u32 90)))
+          (do (set x (add x (const u32 32)))) (do))
+        (if (and (ge y (const u32 65)) (le y (const u32 90)))
+          (do (set y (add y (const u32 32)))) (do))
+        (if (ne x y) (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  (fn http_method_valid
+    (params (v string))
+    (ret bool)
+    (effects)
+    (let n (str.len v))
+    (if (eq n (const u64 0)) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at v i)))
+        (if (not (call hv_is_tchar b))
+          (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  (fn http_scheme_valid
+    (params (v string))
+    (ret bool)
+    (effects)
+    (let n (str.len v))
+    (if (eq n (const u64 0)) (do (return (const bool false))) (do))
+    (let b0 (cast wrap u32 (str.byte_at v (const u64 0))))
+    (if (not (call hv_is_alpha b0))
+      (do (return (const bool false))) (do))
+    (let i (const u64 1))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at v i)))
+        (let ok (or (call hv_is_alpha b)
+                 (or (call hv_is_digit b)
+                     (or (eq b (const u32 43)) (or (eq b (const u32 45))
+                         (eq b (const u32 46)))))))
+        (if (not ok) (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  ;; Printable US-ASCII excluding space (nghttp2 check_path).
+  (fn http_path_valid
+    (params (v string))
+    (ret bool)
+    (effects)
+    (let n (str.len v))
+    (if (eq n (const u64 0)) (do (return (const bool true))) (do))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at v i)))
+        (if (or (ge b (const u32 32)) (eq b (const u32 0)))
+          (do
+            (if (gt b (const u32 126))
+              (do (return (const bool false))) (do)))
+          (do (return (const bool false))))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  ;; RFC 3986 authority characters used by nghttp2 (@ excluded).
+  (fn http_authority_char
+    (params (b u32))
+    (ret bool)
+    (effects)
+    (if (or (or (call hv_is_tchar b) (eq b (const u32 58)))
+            (or (eq b (const u32 91)) (eq b (const u32 93))))
+      (do (return (const bool true))) (do))
+    (return (or (eq b (const u32 44)) (or (eq b (const u32 59))
+                (eq b (const u32 61))))))
+
+  (fn http_authority_valid
+    (params (v string))
+    (ret bool)
+    (effects)
+    (let n (str.len v))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at v i)))
+        (if (not (call http_authority_char b))
+          (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
+  ;; Decimal non-negative integer no larger than INT64_MAX; -1 on error.
+  (fn http_parse_uint
+    (params (v string))
+    (ret i64)
+    (effects)
+    (let n (str.len v))
+    (if (eq n (const u64 0)) (do (return (cast wrap i64 (const i64 -1)))) (do))
+    (let acc (const u64 0))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let b (cast wrap u32 (str.byte_at v i)))
+        (if (not (call hv_is_digit b))
+          (do (return (cast wrap i64 (const i64 -1)))) (do))
+        (let d (cast wrap u64 (sub b (const u32 48))))
+        ;; reject values that would exceed INT64_MAX
+        (if (gt acc (const u64 922337203685477579))
+          (do (return (cast wrap i64 (const i64 -1)))) (do))
+        (let na (add (mul acc (const u64 10)) d))
+        (if (gt na (const u64 9223372036854775807))
+          (do (return (cast wrap i64 (const i64 -1)))) (do))
+        (set acc na)
+        (set i (add i (const u64 1)))))
+    (return (cast wrap i64 acc)))
+
+  (fn hsv
+    (params (v string))
+    (ret bool)
+    (effects)
+    (if (ne (str.len v) (const u64 3)) (do (return (const bool false))) (do))
+    (let b0 (cast wrap u32 (str.byte_at v (const u64 0))))
+    (if (or (lt b0 (const u32 49)) (gt b0 (const u32 57)))
+      (do (return (const bool false))) (do))
+    (let b1 (cast wrap u32 (str.byte_at v (const u64 1))))
+    (let b2 (cast wrap u32 (str.byte_at v (const u64 2))))
+    (if (or (not (call hv_is_digit b1)) (not (call hv_is_digit b2)))
+      (do (return (const bool false))) (do))
+    ;; nghttp2 rejects 101 as an informational status in HTTP/2.
+    (if (and (and (eq b0 (const u32 49)) (eq b1 (const u32 48)))
+             (eq b2 (const u32 49)))
+      (do (return (const bool false))) (do))
+    (return (const bool true)))
+
+  (fn http_is_forbidden
+    (params (name string))
+    (ret bool)
+    (effects)
+    (if (str.eq name "connection") (do (return (const bool true))) (do))
+    (if (str.eq name "keep-alive") (do (return (const bool true))) (do))
+    (if (str.eq name "proxy-connection") (do (return (const bool true))) (do))
+    (if (str.eq name "transfer-encoding") (do (return (const bool true))) (do))
+    (if (str.eq name "upgrade") (do (return (const bool true))) (do))
+    (return (const bool false)))
+
+  ;; Common checks for any single header line; returns 0 on success, 1 on
+  ;; error (pseudo headers are checked by the request/response validators).
+  (fn http_check_common
+    (params (name string) (value string))
+    (ret i64)
+    (effects)
+    (let n (str.len name))
+    (if (eq n (const u64 0)) (do (return (const i64 1))) (do))
+    (let is_pseudo (eq (str.byte_at name (const u64 0)) (const u8 58)))
+    (if is_pseudo
+      (do
+        (if (not (call http_pseudo_valid name)) (do (return (const i64 1))) (do)))
+      (do
+        (if (not (call http_name_valid name)) (do (return (const i64 1))) (do))
+        (if (call http_is_forbidden name) (do (return (const i64 1))) (do))))
+    (if (not (call http_value_valid value)) (do (return (const i64 1))) (do))
+    (if (str.eq name "te")
+      (do
+        (if (not (call http_eq_ci value "trailers"))
+          (do (return (const i64 1))) (do)))
+      (do))
+    (return (const i64 0)))
+
+  (fn http_req_pseudo_flag
+    (params (name string))
+    (ret u64)
+    (effects)
+    (if (str.eq name ":method") (do (return (const u64 1))) (do))
+    (if (str.eq name ":scheme") (do (return (const u64 2))) (do))
+    (if (str.eq name ":path") (do (return (const u64 4))) (do))
+    (if (str.eq name ":authority") (do (return (const u64 8))) (do))
+    (if (str.eq name ":protocol") (do (return (const u64 16))) (do))
+    (return (const u64 64)))
+
+  ;; Validate a request header list.  Returns 0 on success, 1 on malformed.
+  (fn http_validate_request
+    (params (body string) (spans i64) (connect_protocol bool))
+    (ret i64)
+    (effects alloc)
+    (let cnt (call hdr_count spans))
+    (let seen (const u64 0))
+    (let pseudo_after (const bool false))
+    (let regular (const bool false))
+    (let method_connect (const bool false))
+    (let method_options (const bool false))
+    (let scheme_http (const bool false))
+    (let path_regular (const bool false))
+    (let path_asterisk (const bool false))
+    (let has_cl (const bool false))
+    (let i (const u64 0))
+    (while (lt i cnt)
+      (do
+        (let name (call hdr_name body spans i))
+        (let value (call hdr_value body spans i))
+        (if (eq (str.len name) (const u64 0))
+          (do (return (const i64 1))) (do))
+        (if (ne (call http_check_common name value) (const i64 0))
+          (do (return (const i64 1))) (do))
+        (if (eq (str.byte_at name (const u64 0)) (const u8 58))
+          (do
+            (if regular (do (return (const i64 1))) (do))
+            (let fl (call http_req_pseudo_flag name))
+            (if (eq fl (const u64 64)) (do (return (const i64 1))) (do))
+            (if (eq fl (const u64 16))
+              (do
+                (if (not connect_protocol) (do (return (const i64 1))) (do))
+                (if (eq (band seen fl) fl) (do (return (const i64 1))) (do))
+                (if (eq (str.len value) (const u64 0)) (do (return (const i64 1))) (do))
+                (set seen (bor seen fl)))
+              (do
+                (if (ne (band seen fl) (const u64 0)) (do (return (const i64 1))) (do))
+                (if (eq (str.len value) (const u64 0)) (do (return (const i64 1))) (do))
+                (if (eq fl (const u64 1))
+                  (do
+                    (if (not (call http_method_valid value)) (do (return (const i64 1))) (do))
+                    (if (str.eq value "CONNECT") (do (set method_connect (const bool true))) (do))
+                    (if (str.eq value "OPTIONS") (do (set method_options (const bool true))) (do)))
+                  (do))
+                (if (eq fl (const u64 2))
+                  (do
+                    (if (not (call http_scheme_valid value)) (do (return (const i64 1))) (do))
+                    (if (call http_eq_ci value "http")
+                      (do (set scheme_http (const bool true))) (do))
+                    (if (call http_eq_ci value "https")
+                      (do (set scheme_http (const bool true))) (do)))
+                  (do))
+                (if (eq fl (const u64 4))
+                  (do
+                    (if (not (call http_path_valid value)) (do (return (const i64 1))) (do))
+                    (if (and (gt (str.len value) (const u64 0))
+                             (eq (str.byte_at value (const u64 0)) (const u8 47)))
+                      (do (set path_regular (const bool true))) (do))
+                    (if (str.eq value "*") (do (set path_asterisk (const bool true))) (do)))
+                  (do))
+                (if (eq fl (const u64 8))
+                  (do
+                    (if (not (call http_authority_valid value))
+                      (do (return (const i64 1))) (do)))
+                  (do))
+                (set seen (bor seen fl))))
+            (set pseudo_after (const bool true)))
+          (do
+            (set regular (const bool true))
+            (if (str.eq name "content-length")
+              (do
+                (if has_cl (do (return (const i64 1))) (do))
+                (set has_cl (const bool true))
+                (if (lt (call http_parse_uint value) (cast wrap i64 (const i64 0)))
+                  (do (return (const i64 1))) (do)))
+              (do))
+            (if (str.eq name "host")
+              (do
+                (if (not (call http_authority_valid value))
+                  (do (return (const i64 1))) (do))
+                (if (gt (str.len value) (const u64 0))
+                  (do (set seen (bor seen (const u64 32))))
+                  (do (return (const i64 1)))))
+              (do))))
+        (drop name)
+        (drop value)
+        (set i (add i (const u64 1)))))
+    (drop pseudo_after)
+    (if method_connect
+      (do
+        (if (ne (band seen (const u64 16)) (const u64 0))
+          (do
+            ;; extended CONNECT: scheme and path still required
+            (if (or (ne (band seen (const u64 2)) (const u64 2))
+                    (ne (band seen (const u64 4)) (const u64 4)))
+              (do (return (const i64 1))) (do)))
+          (do
+            ;; plain CONNECT must omit :scheme and :path
+            (if (or (ne (band seen (const u64 2)) (const u64 0))
+                    (ne (band seen (const u64 4)) (const u64 0)))
+              (do (return (const i64 1))) (do)))))
+      (do
+        (if (ne (band seen (const u64 7)) (const u64 7))
+          (do (return (const i64 1))) (do))))
+    (if (eq (band seen (const u64 40)) (const u64 0))
+      (do (return (const i64 1))) (do))
+    (if scheme_http
+      (do
+        (if (or path_regular (and method_options path_asterisk))
+          (do)
+          (do (return (const i64 1)))))
+      (do))
+    (return (const i64 0)))
+
+  ;; Validate a response header list.  Returns 0 on success, 1 on malformed.
+  (fn http_validate_response
+    (params (body string) (spans i64))
+    (ret i64)
+    (effects alloc)
+    (let cnt (call hdr_count spans))
+    (let seen_status (const bool false))
+    (let status_ln (const u64 0))
+    (let regular (const bool false))
+    (let has_cl (const bool false))
+    (let i (const u64 0))
+    (while (lt i cnt)
+      (do
+        (let name (call hdr_name body spans i))
+        (let value (call hdr_value body spans i))
+        (if (eq (str.len name) (const u64 0))
+          (do (return (const i64 1))) (do))
+        (if (ne (call http_check_common name value) (const i64 0))
+          (do (return (const i64 1))) (do))
+        (if (eq (str.byte_at name (const u64 0)) (const u8 58))
+          (do
+            (if regular (do (return (const i64 1))) (do))
+            (if (not (str.eq name ":status"))
+              (do (return (const i64 1))) (do))
+            (if seen_status (do (return (const i64 1))) (do))
+            (if (not (call hsv value))
+              (do (return (const i64 1))) (do))
+            (set seen_status (const bool true))
+            (set status_ln (cast wrap u64 (call http_parse_uint value))))
+          (do
+            (set regular (const bool true))
+            (if (str.eq name "content-length")
+              (do
+                (if has_cl (do (return (const i64 1))) (do))
+                (set has_cl (const bool true))
+                (let clv (call http_parse_uint value))
+                (if (lt clv (cast wrap i64 (const i64 0)))
+                  (do (return (const i64 1))) (do))
+                (if (eq (call udiv status_ln (const u64 100)) (const u64 1))
+                  (do (return (const i64 1))) (do))
+                (if (and (eq status_ln (const u64 204)) (ne clv (const i64 0)))
+                  (do (return (const i64 1))) (do)))
+              (do))))
+        (drop name)
+        (drop value)
+        (set i (add i (const u64 1)))))
+    (if (not seen_status) (do (return (const i64 1))) (do))
+    (return (const i64 0)))
+
+  ;; Trailers: no pseudo headers, regular field checks apply.
+  (fn http_validate_trailer
+    (params (body string) (spans i64))
+    (ret i64)
+    (effects alloc)
+    (let cnt (call hdr_count spans))
+    (let i (const u64 0))
+    (while (lt i cnt)
+      (do
+        (let name (call hdr_name body spans i))
+        (let value (call hdr_value body spans i))
+        (if (eq (str.len name) (const u64 0))
+          (do (return (const i64 1))) (do))
+        (if (eq (str.byte_at name (const u64 0)) (const u8 58))
+          (do (return (const i64 1))) (do))
+        (if (ne (call http_check_common name value) (const i64 0))
+          (do (return (const i64 1))) (do))
+        (drop name)
+        (drop value)
+        (set i (add i (const u64 1)))))
+    (return (const i64 0)))
+
+  ;; content-length of a header list: -1 absent, -2 invalid or duplicated,
+  ;; otherwise the parsed value.
+  (fn http_content_length
+    (params (body string) (spans i64))
+    (ret i64)
+    (effects alloc)
+    (let cnt (call hdr_count spans))
+    (let found (const bool false))
+    (let ok (const bool true))
+    (let val (const i64 0))
+    (let i (const u64 0))
+    (while (and ok (lt i cnt))
+      (do
+        (let name (call hdr_name body spans i))
+        (if (str.eq name "content-length")
+          (do
+            (if found (do (set ok (const bool false))) (do))
+            (let v (call hdr_value body spans i))
+            (let pv (call http_parse_uint v))
+            (drop v)
+            (if (lt pv (cast wrap i64 (const i64 0)))
+              (do (set ok (const bool false))) (do))
+            (if ok
+              (do
+                (set found (const bool true))
+                (set val pv))
+              (do)))
+          (do))
+        (drop name)
+        (set i (add i (const u64 1)))))
+    (if ok
+      (do
+        (if found
+          (do (return val))
+          (do (return (cast wrap i64 (const i64 -1))))))
+      (do (return (cast wrap i64 (const i64 -2))))))
+)

@@ -27,10 +27,12 @@ prepare:
 
 check:
 	$(ANLANGC) check src/main.anl
+	@if [ -f tests/logic_test.anl ]; then $(ANLANGC) check tests/logic_test.anl; fi
 
 build: prepare
 	$(ANLANGC) build --cpu $(CPU) src/main.anl -o $(BUILD)/anhttp2
 	@if [ -f tests/logic_test.anl ]; then $(ANLANGC) build --cpu $(CPU) tests/logic_test.anl -o $(BUILD)/logic_test; fi
+	@if [ -f tests/bench/bench_anhttp2.anl ]; then $(ANLANGC) build --cpu $(CPU) tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2; fi
 
 build-baseline: prepare
 	$(ANLANGC) build --cpu baseline src/main.anl -o $(BUILD)/anhttp2_baseline
