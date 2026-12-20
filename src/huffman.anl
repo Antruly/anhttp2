@@ -225,7 +225,7 @@
           (do
             (if (lt pos end)
               (do
-                (let lb (cast wrap u64 (str.byte_at s pos)))
+                (let lb (cast wrap u64 (str.byte_at_unchecked s pos)))
                 (set acc (shl lb (const u64 56)))
                 (set nbits (const u64 8))
                 (set pos (add pos (const u64 1))))
@@ -242,18 +242,18 @@
               (do (set lbad (const bool true)))
               (do
                 (let mo (shl clen (const u64 3)))
-                (let cnt (cast wrap u64 (str.byte_at lmeta (add mo (const u64 4)))))
-                (let fc (cast wrap u64 (str.load_u32_le lmeta mo)))
+                (let cnt (cast wrap u64 (str.byte_at_unchecked lmeta (add mo (const u64 4)))))
+                (let fc (cast wrap u64 (str.load_u32_le_unchecked lmeta mo)))
                 (if (and (ge lcode fc) (lt (sub lcode fc) cnt))
                   (do
-                    (let flo (cast wrap u64 (str.byte_at lmeta (add mo (const u64 6)))))
-                    (let fhi (cast wrap u64 (str.byte_at lmeta (add mo (const u64 7)))))
+                    (let flo (cast wrap u64 (str.byte_at_unchecked lmeta (add mo (const u64 6)))))
+                    (let fhi (cast wrap u64 (str.byte_at_unchecked lmeta (add mo (const u64 7)))))
                     (let fidx (bor flo (shl fhi (const u64 8))))
                     (let sidx (add fidx (sub lcode fc)))
                     (if (eq sidx (const u64 256))
                       (do (set lbad (const bool true)))
                       (do
-                        (set lsym (cast wrap u64 (str.byte_at lsyms sidx)))
+                        (set lsym (cast wrap u64 (str.byte_at_unchecked lsyms sidx)))
                         (set found (const bool true)))))
                   (do))))))))
     (let good (and found (not lbad)))
@@ -286,7 +286,7 @@
                   (do (set tdone (const bool true)))
                   (do
                     (let idxt (shr acc (const u64 52)))
-                    (let entt (cast wrap u64 (str.load_u32_le fast (shl idxt (const u64 2)))))
+                    (let entt (cast wrap u64 (str.load_u32_le_unchecked fast (shl idxt (const u64 2)))))
                     (let bitst (band entt (const u64 255)))
                     (let firstt (shr entt (const u64 25)))
                     (if (and (ne bitst (const u64 0)) (le firstt nbits))
@@ -307,7 +307,7 @@
           (do
             (if (and (le (add pos (const u64 8)) end) (le nbits (const u64 56)))
               (do
-                (let vw (cast wrap u64 (str.load_u64_le s pos)))
+                (let vw (cast wrap u64 (str.load_u64_le_unchecked s pos)))
                 (let ww (call bswap64 vw))
                 (let freeb (sub (const u64 64) nbits))
                 (let k (shr freeb (const u64 3)))
@@ -320,7 +320,7 @@
               (do
                 (while (and (lt nbits (const u64 57)) (lt pos end))
                   (do
-                    (let rb (cast wrap u64 (str.byte_at s pos)))
+                    (let rb (cast wrap u64 (str.byte_at_unchecked s pos)))
                     (let rsh (sub (const u64 56) nbits))
                     (set acc (bor acc (shl rb rsh)))
                     (set nbits (add nbits (const u64 8)))
@@ -328,7 +328,7 @@
             (while (and ok (ge nbits (const u64 12)))
               (do
                 (let idx0 (shr acc (const u64 52)))
-                (let ent0 (cast wrap u64 (str.load_u32_le fast (shl idx0 (const u64 2)))))
+                (let ent0 (cast wrap u64 (str.load_u32_le_unchecked fast (shl idx0 (const u64 2)))))
                 (let bits0 (band ent0 (const u64 255)))
                 (if (ne bits0 (const u64 0))
                   (do
