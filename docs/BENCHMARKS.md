@@ -53,25 +53,25 @@ Notes on口径 (methodology):
 
 | workload | nghttp2 -O3 (ns) | nghttp2 native (ns) | hidi (ns) | anhttp2 native (ns) | anhttp2 baseline (ns) | nghttp2/anhttp2 | hidi/anhttp2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| hpack_decode_browser | 3871.6 | 3867.5 | 3341.1 | 5466.0 | 5202.2 | 0.71x | 0.61x |
-| hpack_decode_100 | 23233.3 | 23210.8 | 25548.3 | 37364.1 | 36779.6 | 0.62x | 0.68x |
-| hpack_encode_browser | 480.9 | 477.8 | 466.7 | 1939.4 | 1916.5 | 0.25x | 0.24x |
-| hpack_encode_100 | 17382.2 | 17390.1 | 18292.6 | 60116.6 | 60677.0 | 0.29x | 0.30x |
-| huffman_decode | 16783.5 | 16884.8 | 12789.7 | 22064.1 | 21463.2 | 0.76x | 0.58x |
-| frame_parse_small | 10.5 | 10.0 | 22.0 | 18.0 | 17.2 | 0.58x | 1.22x |
-| data_16k | 479.3 | 320.0 | 195.8 | 736.3 | 1008.3 | 0.65x | 0.27x |
-| request_stream | 1395.1 | 1402.3 | 515.6 | 5452.9 | 5843.1 | 0.26x | 0.09x |
-| headers_block | 30058.6 | 30142.6 | 27435.5 | 49970.3 | 51012.2 | 0.60x | 0.55x |
+| hpack_decode_browser | 4075.4 | 4240.8 | 3698.6 | 6197.7 | 6067.2 | 0.66x | 0.60x |
+| hpack_decode_100 | 24788.0 | 25402.3 | 26942.7 | 41795.6 | 40949.8 | 0.59x | 0.64x |
+| hpack_encode_browser | 518.4 | 511.0 | 491.4 | 2098.4 | 2209.1 | 0.25x | 0.23x |
+| hpack_encode_100 | 19226.9 | 19814.3 | 19287.4 | 66086.2 | 68633.7 | 0.29x | 0.29x |
+| huffman_decode | 18660.9 | 19222.6 | 13884.7 | 23896.1 | 24679.7 | 0.78x | 0.58x |
+| frame_parse_small | 11.1 | 11.0 | 22.8 | 19.9 | 19.4 | 0.56x | 1.15x |
+| data_16k | 534.3 | 368.8 | 218.4 | 799.6 | 1157.5 | 0.67x | 0.27x |
+| request_stream | 1545.5 | 1581.1 | 566.7 | 5963.2 | 7522.2 | 0.26x | 0.10x |
+| headers_block | 33469.1 | 34559.6 | 28871.3 | 54563.6 | 60835.8 | 0.61x | 0.53x |
 
 Peak RSS measured with `/usr/bin/time -f %M` on one bundle pass:
 
 | tool | peak RSS (KB) |
 | --- | ---: |
-| nghttp2 -O3 | 1996 |
-| nghttp2 native | 2060 |
-| hidi | 3632 |
-| anhttp2 native | 320276 |
-| anhttp2 baseline | 320916 |
+| nghttp2 -O3 | 1872 |
+| nghttp2 native | 1872 |
+| hidi | 3440 |
+| anhttp2 native | 320004 |
+| anhttp2 baseline | 320920 |
 
 The anhttp2 RSS figure is dominated by the benchmark loop running tens of
 thousands of decode/encode iterations in one process and the AnLang runtime
