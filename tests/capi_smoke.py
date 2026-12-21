@@ -165,6 +165,49 @@ class Capi:
             "anhttp2_frame_build_unknown", i64,
             [u64, u64, u64, u8p, c_sz, u64, u8p, c_sz, szp])
 
+        # connection
+        self.conn_new = bind(
+            "anhttp2_conn_new", i64,
+            [u64, u64, u64, u64, u64])
+        self.conn_free = bind("anhttp2_conn_free", None, [i64])
+        self.conn_set_local_settings = bind(
+            "anhttp2_conn_set_local_settings", i64,
+            [i64, u64, u64, u64, u64])
+        self.conn_preface = bind("anhttp2_conn_preface", i64, [u8p, c_sz, szp])
+        self.conn_feed = bind(
+            "anhttp2_conn_feed", i64, [i64, u8p, c_sz, szp, szp, szp])
+        self.conn_event_count = bind("anhttp2_conn_event_count", u64, [i64])
+        self.conn_event_type = bind("anhttp2_conn_event_type", i64, [i64, c_sz])
+        for name in ("stream", "flags", "len", "aux1", "aux2", "aux3"):
+            setattr(self, "conn_event_" + name,
+                    bind("anhttp2_conn_event_" + name, u64, [i64, c_sz]))
+        self.conn_event_data = bind(
+            "anhttp2_conn_event_data", i64, [i64, c_sz, u8p, c_sz, szp])
+        self.conn_event_header_count = bind(
+            "anhttp2_conn_event_header_count", u64, [i64, c_sz])
+        self.conn_event_header_name = bind(
+            "anhttp2_conn_event_header_name", i64,
+            [i64, c_sz, c_sz, u8p, c_sz, szp])
+        self.conn_event_header_value = bind(
+            "anhttp2_conn_event_header_value", i64,
+            [i64, c_sz, c_sz, u8p, c_sz, szp])
+        self.conn_event_setting_count = bind(
+            "anhttp2_conn_event_setting_count", u64, [i64, c_sz])
+        self.conn_event_setting_id = bind(
+            "anhttp2_conn_event_setting_id", u64, [i64, c_sz, c_sz])
+        self.conn_event_setting_value = bind(
+            "anhttp2_conn_event_setting_value", u64, [i64, c_sz, c_sz])
+        self.conn_event_ping_opaque = bind(
+            "anhttp2_conn_event_ping_opaque", u64, [i64, c_sz])
+        self.conn_stream_state = bind(
+            "anhttp2_conn_stream_state", i64, [i64, u64])
+        self.conn_peer_window = bind(
+            "anhttp2_conn_peer_window", i64, [i64, u64])
+        self.conn_begin_stream = bind(
+            "anhttp2_conn_begin_stream", u64, [i64])
+        self.conn_window_update_local = bind(
+            "anhttp2_conn_window_update_local", i64, [i64, u64, u64])
+
     # -- frame helpers ----------------------------------------------
 
     def frame_parse_one(self, data, max_frame_size=16384, role=1):
@@ -274,6 +317,75 @@ class Capi:
         else:
             check(buf.raw[n.value] == 0, "builder trailing NUL")
         return rc, data
+
+    # -- connection helpers -----------------------------------------
+    def conn_feed_call(self, conn, data):
+        p, n, keep = self.ptr(data)
+        consumed = c_sz(0xDEAD)
+        errc = c_sz(0xDEAD)
+        sid = c_sz(0xDEAD)
+        st = self.conn_feed(conn, p, n, ctypes.byref(consumed),
+                            ctypes.byref(errc), ctypes.byref(sid))
+        return st, consumed.value, errc.value, sid.value
+
+    def _copy_conn_string(self, fn, args, cap=4096):
+        n = c_sz(0)
+        rc = fn(*(args + [None, 0, ctypes.byref(n)]))
+        if rc == OK and n.value == 0:
+            return rc, b""
+        if rc != TOO_SMALL:
+            return rc, None
+        need = n.value
+        if cap is not None and cap < need:
+            buf = ctypes.create_string_buffer(b"\xAA" * (need + 2))
+            rc = fn(*(args + [ctypes.cast(buf, u8p), cap, ctypes.byref(n)]))
+            check(rc == TOO_SMALL and n.value == need and
+                  buf.raw[:cap] == b"\xAA" * cap, "conn copy too small")
+            return rc, None
+        buf = ctypes.create_string_buffer(b"\xAA" * (need + 2))
+        rc = fn(*(args + [ctypes.cast(buf, u8p), need + 1, ctypes.byref(n)]))
+        check(rc == OK and n.value == need and buf.raw[need] == 0,
+              f"conn copy rc={rc} n={n.value} need={need}")
+        return rc, buf.raw[:need]
+
+    def conn_events(self, conn):
+        evs = []
+        for i in range(self.conn_event_count(conn)):
+            t = self.conn_event_type(conn, i)
+            ev = {
+                "type": t,
+                "stream": self.conn_event_stream(conn, i),
+                "flags": self.conn_event_flags(conn, i),
+                "aux1": self.conn_event_aux1(conn, i),
+                "aux2": self.conn_event_aux2(conn, i),
+                "aux3": self.conn_event_aux3(conn, i),
+                "len": self.conn_event_len(conn, i),
+            }
+            if t in (1, 8, 10):
+                _, data = self._copy_conn_string(
+                    self.conn_event_data, [conn, i])
+                ev["data"] = data
+            if t in (2, 6):
+                hc = self.conn_event_header_count(conn, i)
+                hdrs = []
+                for j in range(hc):
+                    _, n = self._copy_conn_string(
+                        self.conn_event_header_name, [conn, i, j])
+                    _, v = self._copy_conn_string(
+                        self.conn_event_header_value, [conn, i, j])
+                    hdrs.append((n, v))
+                ev["headers"] = hdrs
+            if t == 5:
+                sc = self.conn_event_setting_count(conn, i)
+                settings = []
+                for j in range(sc):
+                    settings.append((self.conn_event_setting_id(conn, i, j),
+                                     self.conn_event_setting_value(conn, i, j)))
+                ev["settings"] = settings
+            if t == 7:
+                ev["opaque"] = self.conn_event_ping_opaque(conn, i)
+            evs.append(ev)
+        return evs
 
     # -- generic buffer helpers -------------------------------------
     @staticmethod
@@ -1270,6 +1382,388 @@ def test_frames_build(c):
     c.frame_result_free(r)
 
 
+def cli_conn(role, maxf, maxhl, maxc, nopen, chunks):
+    line = f"{role} {maxf} {maxhl} {maxc} {nopen} {len(chunks)} " + " ".join(
+        hx(c) for c in chunks)
+    out = run_cli(["conn"], [line])
+    recs = []
+    feed_err = None
+    begun = 0
+    started = False
+    for l in out:
+        if l == "BEGIN":
+            started = True
+            continue
+        assert started, out
+        if l.startswith("O ") and begun < nopen:
+            recs.append({"kind": "begin", "stream": int(l.split()[1])})
+            begun += 1
+            continue
+        if l == "OK":
+            break
+        if l.startswith("ERR "):
+            feed_err = int(l.split()[1])
+            break
+        p = l.split()
+        if p[0] == "D":
+            recs.append({"type": 1, "stream": int(p[1]), "flags": int(p[2]),
+                         "data": bytes.fromhex(p[3]) if p[3] != "-" else b""})
+        elif p[0] == "H":
+            stream = int(p[1]); flags = int(p[2]); hc = int(p[3])
+            hdrs = []
+            for tok in p[4:4 + hc]:
+                n, v = tok.split(":", 1)
+                hdrs.append((bytes.fromhex(n) if n != "-" else b"",
+                             bytes.fromhex(v) if v != "-" else b""))
+            recs.append({"type": 2, "stream": stream, "flags": flags,
+                         "headers": hdrs})
+        elif p[0] == "P":
+            stream = int(p[1]); flags = int(p[2]); promised = int(p[3])
+            hc = int(p[4])
+            hdrs = []
+            for tok in p[5:5 + hc]:
+                n, v = tok.split(":", 1)
+                hdrs.append((bytes.fromhex(n) if n != "-" else b"",
+                             bytes.fromhex(v) if v != "-" else b""))
+            recs.append({"type": 6, "stream": stream, "flags": flags,
+                         "aux1": promised, "headers": hdrs})
+        elif p[0] == "Y":
+            recs.append({"type": 3, "stream": int(p[1]), "flags": int(p[2]),
+                         "aux1": int(p[3]), "aux2": int(p[4]),
+                         "aux3": int(p[5])})
+        elif p[0] == "R":
+            recs.append({"type": 4, "stream": int(p[1]), "aux1": int(p[2])})
+        elif p[0] == "S":
+            flags = int(p[1]); count = int(p[2])
+            settings = []
+            for tok in p[3:3 + count]:
+                i, v = tok.split("=", 1)
+                settings.append((int(i), int(v)))
+            recs.append({"type": 5, "flags": flags, "aux1": count,
+                         "settings": settings})
+        elif p[0] == "G":
+            recs.append({"type": 7, "flags": int(p[1]), "opaque": int(p[2])})
+        elif p[0] == "O":
+            recs.append({"type": 8, "aux1": int(p[1]), "aux2": int(p[2]),
+                         "data": bytes.fromhex(p[3]) if p[3] != "-" else b""})
+        elif p[0] == "W":
+            recs.append({"type": 9, "stream": int(p[1]), "aux1": int(p[2])})
+        elif p[0] == "U":
+            recs.append({"type": 10, "aux1": int(p[1]), "stream": int(p[2]),
+                         "flags": int(p[3]),
+                         "data": bytes.fromhex(p[4]) if p[4] != "-" else b""})
+        elif p[0] == "E":
+            recs.append({"type": 11, "stream": int(p[1]), "aux1": int(p[2])})
+        else:
+            raise AssertionError(f"unknown conn CLI line: {l}")
+    return recs, feed_err
+
+
+def conn_match(cli_events, c_events):
+    cli_evs = [e for e in cli_events if e.get("kind") != "begin"]
+    check(len(cli_evs) == len(c_events),
+          f"conn event count {len(cli_evs)} != {len(c_events)}")
+    for i, (ce, ge) in enumerate(zip(cli_evs, c_events)):
+        for k, v in ce.items():
+            if k == "type":
+                check(ge["type"] == v, f"event {i} type {ge['type']} != {v}")
+            elif k == "settings":
+                check(ge.get("settings") == v, f"event {i} settings")
+            elif k == "opaque":
+                check(ge.get("opaque") == v, f"event {i} opaque")
+            elif k in ("data", "headers"):
+                check(ge.get(k) == v, f"event {i} {k}: {ge.get(k)} != {v}")
+            else:
+                check(ge.get(k) == v,
+                      f"event {i} {k}: {ge.get(k)} != {v}")
+
+
+def conn_scenario(chunks, role=1, maxf=16384, maxhl=65536, maxc=100,
+                  nopen=0, split_feeds=None):
+    return {"chunks": chunks, "role": role, "maxf": maxf, "maxhl": maxhl,
+            "maxc": maxc, "nopen": nopen, "feeds": split_feeds}
+
+
+def test_conn(c):
+    pref = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    def build(fn, *args):
+        n = c_sz(0)
+        rc = fn(*args, None, 0, ctypes.byref(n))
+        check(rc in (TOO_SMALL, OK), f"conn build size rc={rc}")
+        need = n.value
+        buf = ctypes.create_string_buffer(need + 1)
+        rc = fn(*args, ctypes.cast(buf, u8p), need + 1, ctypes.byref(n))
+        check(rc == OK, f"conn build rc={rc}")
+        return buf.raw[:n.value]
+
+    def hdr_frame(stream, end_stream, fragment, end_headers=True,
+                  priority=False, padded=False, pad=0):
+        p, ln, _ = c.ptr(fragment)
+        return build(c.frame_build_headers, stream, end_stream, end_headers,
+                     padded, pad, priority, False, 0, 0, p, ln, 16384)
+
+    settings_empty = build(c.frame_build_settings, False, None, 0, 16384, 1)
+    hblock = bytes.fromhex("828684418cf1e3c2e5f23a6ba0ab90f4ff")
+    headers = hdr_frame(1, False, hblock)
+    d1 = build(c.frame_build_data, 1, False, False, 0,
+               *c.ptr(b"hello")[:2], 16384)
+    d2 = build(c.frame_build_data, 1, True, False, 0,
+               *c.ptr(b" world")[:2], 16384)
+
+    # 1. Basic server connection all in one feed (matches CLI conn mode).
+    stream = pref + settings_empty + headers + d1 + d2
+    chunks = [stream]
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, chunks)
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    check(h > 0, "conn new")
+    st, cons, ec, sid = c.conn_feed_call(h, stream)
+    check(st == 0 and cons == len(stream) and ec == 0 and sid == 0,
+          "basic feed result")
+    evs = c.conn_events(h)
+    conn_match(cli_ev, evs)
+    check([e["type"] for e in evs] == [5, 2, 1, 1], "basic event types")
+    check(evs[1]["headers"] == [
+        (b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"),
+        (b":authority", b"www.example.com")], "basic headers")
+    check(evs[2]["data"] == b"hello" and evs[3]["data"] == b" world" and
+          evs[3]["flags"] == 1, "basic data")
+    check(c.conn_stream_state(h, 1) == 5, "half closed remote")
+    check(c.conn_event_type(h, 99) == -1 and
+          c.conn_event_stream(h, 99) == 0 and
+          c.conn_event_header_count(h, 99) == 0 and
+          c.conn_event_data(h, 99, None, 0, ctypes.byref(c_sz())) == INVALID,
+          "invalid event accessors")
+    # header buffer semantics on the live event
+    n = c_sz(0)
+    rc = c.conn_event_header_name(h, 1, 0, None, 0, ctypes.byref(n))
+    check(rc == TOO_SMALL and n.value == 7, "conn header size query")
+    buf = ctypes.create_string_buffer(8)
+    rc = c.conn_event_header_name(h, 1, 0, ctypes.cast(buf, u8p), 7,
+                                  ctypes.byref(n))
+    check(rc == OK and n.value == 7 and buf.raw[:7] == b":method" and
+          buf.raw[7] == 0, "conn header exact cap no NUL")
+    buf2 = ctypes.create_string_buffer(8)
+    rc = c.conn_event_header_value(h, 1, 9, ctypes.cast(buf2, u8p), 8,
+                                   ctypes.byref(n))
+    check(rc == NO_HEADER and n.value == 0, "conn header idx range")
+    rc = c.conn_event_header_name(h, 1, 0, None, 4, ctypes.byref(n))
+    check(rc == INVALID, "conn header null out cap>0")
+    rc = c.conn_event_header_name(h, 1, 0, ctypes.cast(buf, u8p), 8, None)
+    check(rc == INVALID, "conn header null out_len")
+    c.conn_free(h)
+
+    # 2. Split feeds byte-by-byte and odd chunk boundaries, cross-checked.
+    for step in (1, 3, 7, 29):
+        pieces = [stream[i:i + step] for i in range(0, len(stream), step)]
+        cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, pieces)
+        h = c.conn_new(1, 16384, 65536, 100, 65535)
+        all_evs = []
+        for piece in pieces:
+            st, _, _, _ = c.conn_feed_call(h, piece)
+            check(st == 0, f"split feed step={step} status {st}")
+            all_evs.extend(c.conn_events(h))
+        conn_match(cli_ev, all_evs)
+        # Concatenate event data/headers.
+        data = b"".join(e["data"] for e in all_evs if e["type"] == 1)
+        check(data == b"hello world", f"split data step={step}")
+        hdr_ev = [e for e in all_evs if e["type"] == 2][0]
+        check(hdr_ev["stream"] == 1 and len(hdr_ev["headers"]) == 4,
+              "split headers")
+        c.conn_free(h)
+
+    # 3. Rich event stream: settings, priority, window updates, data, ping,
+    # goaway, unknown, rst_stream, and stream states.
+    params = (struct.pack(">HI", 3, 100) + struct.pack(">HI", 4, 65535) +
+              struct.pack(">HI", 1, 4096))
+    pp, ppl, _ = c.ptr(params)
+    settings = build(c.frame_build_settings, False, pp, ppl, 16384, 1)
+    prio = build(c.frame_build_priority, 1, True, 0, 5)
+    wu0 = build(c.frame_build_window_update, 0, 100)
+    wu1 = build(c.frame_build_window_update, 1, 50)
+    ping = build(c.frame_build_ping, False, 0x0102030405060708)
+    goaway = build(c.frame_build_goaway, 1, 0, *c.ptr(b"bye")[:2], 16384)
+    unknown = build(c.frame_build_unknown, 250, 0x33, 7, *c.ptr(b"ext")[:2],
+                    16384)
+    rst = build(c.frame_build_rst_stream, 1, 8)
+    rich = (pref + settings + headers + prio + wu0 + wu1 + d1 + ping +
+            goaway + unknown + rst)
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, [rich])
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, cons, ec, sid = c.conn_feed_call(h, rich)
+    check(st == 0 and ec == 0, f"rich feed status={st} ec={ec}")
+    evs = c.conn_events(h)
+    conn_match(cli_ev, evs)
+    types = [e["type"] for e in evs]
+    check(types == [5, 2, 3, 9, 9, 1, 7, 8, 10, 4], f"rich types {types}")
+    check(evs[0]["settings"] == [(3, 100), (4, 65535), (1, 4096)],
+          "settings event values")
+    check(evs[2]["aux1"] == 1 and evs[2]["aux2"] == 0 and
+          evs[2]["aux3"] == 5, "priority fields")
+    check(evs[3]["stream"] == 0 and evs[3]["aux1"] == 100 and
+          evs[4]["stream"] == 1 and evs[4]["aux1"] == 50, "window updates")
+    check(evs[6]["opaque"] == 0x0102030405060708, "ping opaque")
+    check(evs[7]["aux1"] == 1 and evs[7]["aux2"] == 0 and
+          evs[7]["data"] == b"bye", "goaway event")
+    check(evs[8]["aux1"] == 250 and evs[8]["stream"] == 7 and
+          evs[8]["flags"] == 0x33 and evs[8]["data"] == b"ext", "unknown event")
+    check(evs[9]["stream"] == 1 and evs[9]["aux1"] == 8, "rst event")
+    check(c.conn_stream_state(h, 1) == -1, "rst removes stream")
+    check(c.conn_stream_state(h, 99) == -1, "unknown stream state")
+    check(c.conn_peer_window(h, 0) == 65535 + 100, "peer window connection")
+    c.conn_free(h)
+
+    # 4. Client role: local stream begin, response headers, push promise,
+    # flow-control window, and settings event.
+    h = c.conn_new(0, 16384, 65536, 100, 65535)
+    check(h > 0, "client conn new")
+    check(c.conn_begin_stream(h) == 1, "client begin stream 1")
+    check(c.conn_begin_stream(h) == 3, "client begin stream 3")
+    srv_settings = build(c.frame_build_settings, False, None, 0, 16384, 0)
+    resp_block = bytes.fromhex("88")  # :status 200
+    resp_hdr = hdr_frame(1, True, resp_block)
+    push_hdr = build(c.frame_build_push_promise, 1, True, False, 0, 2,
+                     *c.ptr(hblock)[:2], 16384)
+    srv_chunks = [srv_settings + resp_hdr + push_hdr]
+    cli_ev, cli_err = cli_conn(0, 16384, 65536, 100, 2, srv_chunks)
+    st, _, ec, _ = c.conn_feed_call(h, srv_chunks[0])
+    check(cli_err is None and st == 0 and ec == 0,
+          f"client feed st={st} ec={ec} cli_err={cli_err}")
+    evs = c.conn_events(h)
+    conn_match(cli_ev, evs)
+    check(evs[0]["type"] == 5 and evs[1]["type"] == 2 and
+          evs[1]["headers"] == [(b":status", b"200")] and
+          evs[1]["flags"] == 5, "client response headers")
+    check(evs[2]["type"] == 6 and evs[2]["aux1"] == 2 and
+          evs[2]["headers"] == [
+              (b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"),
+              (b":authority", b"www.example.com")], "push promise event")
+    check(c.conn_stream_state(h, 1) == 5, "client stream half closed remote")
+    c.conn_free(h)
+
+    # 5. Error paths and connection error stickiness / stream errors.
+    # RST_STREAM on idle stream -> connection PROTOCOL_ERROR.
+    bad = pref + settings_empty + build(c.frame_build_rst_stream, 1, 8)
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, [bad])
+    check(cli_err == 1, "CLI idle rst error")
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, cons, ec, sid = c.conn_feed_call(h, bad)
+    check(st == 2 and ec == 1, "idle rst conn error")
+    evs = c.conn_events(h)
+    conn_match(cli_ev, evs)
+    # Sticky connection error on next feed.
+    st2, _, ec2, _ = c.conn_feed_call(h, b"")
+    check(st2 == 2 and ec2 == 1, "sticky conn error")
+    c.conn_free(h)
+
+    # Invalid SETTINGS INITIAL_WINDOW_SIZE -> FLOW_CONTROL_ERROR.
+    bad_set = bytes.fromhex("000006040000000000000480000000")
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0,
+                               [pref + settings_empty + bad_set])
+    check(cli_err == 3, "CLI flow control error")
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, _, ec, _ = c.conn_feed_call(h, pref + settings_empty + bad_set)
+    check(st == 2 and ec == 3, "flow control conn error")
+    conn_match(cli_ev, c.conn_events(h))
+    c.conn_free(h)
+
+    # Invalid uppercase header -> stream error, connection stays alive.
+    bad_block = bytes.fromhex(
+        "828784410b6578616d706c652e636f6d4004486f73740b6578616d706c652e636f6d")
+    bad_hdr = hdr_frame(1, False, bad_block)
+    seq = pref + settings_empty + bad_hdr
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, [seq])
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, _, ec, _ = c.conn_feed_call(h, seq)
+    check(st == 0 and ec == 0, "stream error keeps connection alive")
+    evs = c.conn_events(h)
+    conn_match(cli_ev, evs)
+    check(evs[-1]["type"] == 11 and evs[-1]["stream"] == 1 and
+          evs[-1]["aux1"] == 1, "stream error event")
+    check(c.conn_stream_state(h, 1) == -1, "stream error closes stream")
+    c.conn_free(h)
+
+    # CONTINUATION sequencing error -> connection PROTOCOL_ERROR.
+    cont_hdr = build(c.frame_build_continuation, 1, True, *c.ptr(b"x")[:2], 16384)
+    seq = pref + settings_empty + cont_hdr
+    cli_ev, cli_err = cli_conn(1, 16384, 65536, 100, 0, [seq])
+    check(cli_err == 1, "CLI continuation error")
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, _, ec, _ = c.conn_feed_call(h, seq)
+    check(st == 2 and ec == 1, "continuation conn error")
+    conn_match(cli_ev, c.conn_events(h))
+    c.conn_free(h)
+
+    # 6. Preface partial feed, invalid arguments, local helpers.
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    st, cons, ec, _ = c.conn_feed_call(h, pref[:10])
+    check(st == 0 and cons == 10 and ec == 0, "partial preface feed")
+    check(c.conn_events(h) == [], "partial preface no events")
+    st, cons, ec, _ = c.conn_feed_call(h, pref[10:])
+    check(st == 0 and cons == 14, "rest preface feed")
+    c.conn_free(h)
+    check(c.conn_new(2, 16384, 65536, 100, 65535) == 0, "invalid role conn")
+    check(c.conn_new(1, 100, 65536, 100, 65535) == 0, "invalid max frame conn")
+    check(c.conn_new(1, 16384, 65536, 100, 1 << 31) == 0,
+          "invalid window conn")
+    h = c.conn_new(1, 16384, 65536, 0, 65535)
+    check(h > 0 and c.conn_begin_stream(h) == 2,
+          "server local stream id 2 even with peer limit 0")
+    st, _, ec, _ = c.conn_feed_call(h, pref + settings_empty + headers)
+    check(st == 0 and ec == 0, "refused stream feed ok")
+    evs = c.conn_events(h)
+    check(evs[-1]["type"] == 11 and evs[-1]["aux1"] == 7,
+          "peer stream refused at max concurrent 0")
+    c.conn_free(h)
+    check(c.conn_feed(0, None, 0, None, None, None) == INVALID,
+          "invalid conn feed")
+    h = c.conn_new(1, 16384, 65536, 100, 65535)
+    check(c.conn_feed(h, None, 4, None, None, None) == INVALID,
+          "conn feed null data")
+    check(c.conn_set_local_settings(h, 16384, 1000, 50, 65535) == OK,
+          "set local settings")
+    check(c.conn_set_local_settings(h, 100, 1000, 50, 65535) == INVALID,
+          "set local settings invalid")
+    check(c.conn_window_update_local(h, 0, 100) == OK,
+          "window update local conn")
+    check(c.conn_window_update_local(h, 0, 0) == INVALID,
+          "window update local zero")
+    check(c.conn_window_update_local(h, 1, 100) == INVALID,
+          "window update local unknown stream")
+    check(c.conn_window_update_local(h, 0, 1 << 31) == INVALID,
+          "window update local too large")
+    check(c.conn_peer_window(0, 0) == 0 and c.conn_stream_state(0, 0) == -1 and
+          c.conn_begin_stream(0) == 0, "invalid conn helpers")
+    check(c.conn_event_count(0) == 0 and c.conn_event_type(0, 0) == -1,
+          "invalid conn event accessors")
+    c.conn_free(h)
+    c.conn_free(0)
+    c.conn_free(-4)
+
+    # 7. Preface copy buffer semantics.
+    n = c_sz(0)
+    rc = c.conn_preface(None, 0, ctypes.byref(n))
+    check(rc == TOO_SMALL and n.value == 24, "preface size query")
+    pf = ctypes.create_string_buffer(25)
+    rc = c.conn_preface(ctypes.cast(pf, u8p), 25, ctypes.byref(n))
+    check(rc == OK and n.value == 24 and pf.raw[:24] == pref and
+          pf.raw[24] == 0, "preface copy")
+    rc = c.conn_preface(None, 3, ctypes.byref(n))
+    check(rc == INVALID, "preface null out cap>0")
+    rc = c.conn_preface(ctypes.cast(pf, u8p), 25, None)
+    check(rc == INVALID, "preface null out_len")
+
+    # 8. Max header list size limits decode and yields stream error.
+    h = c.conn_new(1, 16384, 10, 100, 65535)
+    seq = pref + settings_empty + headers
+    st, _, ec, _ = c.conn_feed_call(h, seq)
+    check(st == 0 and ec == 0, "list limit feed ok")
+    evs = c.conn_events(h)
+    check(evs and evs[-1]["type"] == 11 and evs[-1]["aux1"] == 1,
+          "list size stream protocol error")
+    c.conn_free(h)
+
+
+
 def main():
     if not os.path.exists(LIB):
         raise SystemExit(f"missing shared library {LIB}; run make lib")
@@ -1285,6 +1779,7 @@ def main():
     test_hpack_encode(c)
     test_frames_parse(c)
     test_frames_build(c)
+    test_conn(c)
     check(c.copy_string(c.error_name, 0) == b"NO_ERROR", "error_name 0")
     check(c.copy_string(c.error_name, 6) == b"FRAME_SIZE_ERROR", "error_name 6")
     check(c.copy_string(c.error_name, -1) == b"invalid argument", "error_name -1")

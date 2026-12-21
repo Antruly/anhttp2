@@ -285,6 +285,138 @@ int64_t anhttp2_hpack_error_name(int64_t code, uint8_t *out, size_t cap,
 int64_t anhttp2_error_name(int64_t code, uint8_t *out, size_t cap,
                            size_t *out_len);
 
+/*
+ * Connection (receive-side state machine) C ABI.
+ *
+ * anhttp2_conn_new(role, max_frame_size, max_header_list_size,
+ *                  max_concurrent_streams, initial_window_size)
+ * creates a connection handle (> 0) or returns 0 for invalid arguments or
+ * allocation failure. role is ANHTTP2_ROLE_CLIENT or ANHTTP2_ROLE_SERVER.
+ *
+ * anhttp2_conn_feed(conn, data, len, &consumed, &error_code, &stream_id)
+ * copies data into a private buffer, feeds it incrementally, and returns
+ * ANHTTP2_FEED_OK / ANHTTP2_FEED_MORE / ANHTTP2_FEED_CONN_ERROR (or a
+ * negative local error code for invalid arguments/no memory). Events are
+ * cleared at the start of each feed; consume them before the next feed.
+ * Input spans in events are copied by the accessors, so the caller buffer is
+ * never retained. A connection error is sticky: later feeds return
+ * ANHTTP2_FEED_CONN_ERROR with the stored error code.
+ *
+ * Events (ANHTTP2_EV_*):
+ *   DATA           event_data = payload; flags incl. END_STREAM
+ *   HEADERS        header accessors; flags incl. END_STREAM/END_HEADERS
+ *   PUSH_PROMISE   header accessors; aux1 = promised stream id
+ *   PRIORITY       aux1 = exclusive, aux2 = dependency, aux3 = weight
+ *   RST_STREAM     aux1 = error code
+ *   SETTINGS       aux1 = count; setting_id/value accessors; flags ACK
+ *   PING           event_ping_opaque; flags ACK
+ *   GOAWAY         aux1 = last stream id, aux2 = error code; event_data = debug
+ *   WINDOW_UPDATE  stream (0 = connection); aux1 = increment
+ *   UNKNOWN        aux1 = frame type; event_data = payload
+ *   STREAM_ERROR   stream; aux1 = error code; stream is closed
+ * There is no separate stream_close event in the underlying state machine:
+ * RST_STREAM/STREAM_ERROR close a stream, and remote END_STREAM transitions
+ * HEADERS/DATA stream state; poll anhttp2_conn_stream_state() for the state.
+ *
+ * Outgoing frames are not queued by the library: use the frame builders and
+ * anhttp2_conn_preface() to construct bytes, and use anhttp2_conn_begin_stream
+ * / window_update_local to keep local bookkeeping in sync (see docs/C_API.md
+ * for the send-side gaps).
+ */
+typedef enum anhttp2_feed_status {
+    ANHTTP2_FEED_OK = 0,
+    ANHTTP2_FEED_MORE = 1,
+    ANHTTP2_FEED_CONN_ERROR = 2
+} anhttp2_feed_status;
+
+typedef enum anhttp2_event_type {
+    ANHTTP2_EV_DATA = 1,
+    ANHTTP2_EV_HEADERS = 2,
+    ANHTTP2_EV_PRIORITY = 3,
+    ANHTTP2_EV_RST_STREAM = 4,
+    ANHTTP2_EV_SETTINGS = 5,
+    ANHTTP2_EV_PUSH_PROMISE = 6,
+    ANHTTP2_EV_PING = 7,
+    ANHTTP2_EV_GOAWAY = 8,
+    ANHTTP2_EV_WINDOW_UPDATE = 9,
+    ANHTTP2_EV_UNKNOWN = 10,
+    ANHTTP2_EV_STREAM_ERROR = 11
+} anhttp2_event_type;
+
+typedef enum anhttp2_stream_state {
+    ANHTTP2_ST_IDLE = 0,
+    ANHTTP2_ST_RESERVED_LOCAL = 1,
+    ANHTTP2_ST_RESERVED_REMOTE = 2,
+    ANHTTP2_ST_OPEN = 3,
+    ANHTTP2_ST_HALF_CLOSED_LOCAL = 4,
+    ANHTTP2_ST_HALF_CLOSED_REMOTE = 5,
+    ANHTTP2_ST_CLOSED = 6
+} anhttp2_stream_state;
+
+typedef enum anhttp2_http2_error {
+    ANHTTP2_H2_NO_ERROR = 0,
+    ANHTTP2_H2_PROTOCOL_ERROR = 1,
+    ANHTTP2_H2_INTERNAL_ERROR = 2,
+    ANHTTP2_H2_FLOW_CONTROL_ERROR = 3,
+    ANHTTP2_H2_SETTINGS_TIMEOUT = 4,
+    ANHTTP2_H2_STREAM_CLOSED = 5,
+    ANHTTP2_H2_FRAME_SIZE_ERROR = 6,
+    ANHTTP2_H2_REFUSED_STREAM = 7,
+    ANHTTP2_H2_CANCEL = 8,
+    ANHTTP2_H2_COMPRESSION_ERROR = 9,
+    ANHTTP2_H2_CONNECT_ERROR = 10,
+    ANHTTP2_H2_ENHANCE_YOUR_CALM = 11,
+    ANHTTP2_H2_INADEQUATE_SECURITY = 12,
+    ANHTTP2_H2_HTTP_1_1_REQUIRED = 13
+} anhttp2_http2_error;
+
+typedef int64_t anhttp2_conn;
+
+anhttp2_conn anhttp2_conn_new(uint64_t role, uint64_t max_frame_size,
+                              uint64_t max_header_list_size,
+                              uint64_t max_concurrent_streams,
+                              uint64_t initial_window_size);
+void anhttp2_conn_free(anhttp2_conn conn);
+int64_t anhttp2_conn_set_local_settings(anhttp2_conn conn,
+                                        uint64_t max_frame_size,
+                                        uint64_t max_header_list_size,
+                                        uint64_t max_concurrent_streams,
+                                        uint64_t initial_window_size);
+int64_t anhttp2_conn_preface(uint8_t *out, size_t cap, size_t *out_len);
+int64_t anhttp2_conn_feed(anhttp2_conn conn, const uint8_t *data, size_t len,
+                          uint64_t *consumed_out, uint64_t *error_code_out,
+                          uint64_t *stream_id_out);
+
+uint64_t anhttp2_conn_event_count(anhttp2_conn conn);
+int64_t anhttp2_conn_event_type(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_stream(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_flags(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_len(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_aux1(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_aux2(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_aux3(anhttp2_conn conn, size_t i);
+int64_t anhttp2_conn_event_data(anhttp2_conn conn, size_t i, uint8_t *out,
+                                size_t cap, size_t *out_len);
+uint64_t anhttp2_conn_event_header_count(anhttp2_conn conn, size_t i);
+int64_t anhttp2_conn_event_header_name(anhttp2_conn conn, size_t i, size_t j,
+                                       uint8_t *out, size_t cap,
+                                       size_t *out_len);
+int64_t anhttp2_conn_event_header_value(anhttp2_conn conn, size_t i, size_t j,
+                                        uint8_t *out, size_t cap,
+                                        size_t *out_len);
+uint64_t anhttp2_conn_event_setting_count(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_setting_id(anhttp2_conn conn, size_t i, size_t j);
+uint64_t anhttp2_conn_event_setting_value(anhttp2_conn conn, size_t i,
+                                          size_t j);
+uint64_t anhttp2_conn_event_ping_opaque(anhttp2_conn conn, size_t i);
+
+int64_t anhttp2_conn_stream_state(anhttp2_conn conn, uint64_t stream_id);
+int64_t anhttp2_conn_peer_window(anhttp2_conn conn, uint64_t stream_id);
+uint64_t anhttp2_conn_begin_stream(anhttp2_conn conn);
+int64_t anhttp2_conn_window_update_local(anhttp2_conn conn,
+                                         uint64_t stream_id,
+                                         uint64_t increment);
+
 #ifdef __cplusplus
 }
 #endif

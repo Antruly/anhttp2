@@ -9,6 +9,12 @@
           hpack_result encode_result ser_result frame_view
           fv_incomplete fv_frame fv_conn_error fv_stream_error
           ft_settings role_client role_server
+          feed_ok feed_more feed_conn_error
+          ev_data ev_headers ev_priority ev_rst_stream ev_settings
+          ev_push_promise ev_ping ev_goaway ev_window_update ev_unknown
+          ev_stream_error
+          max_window_size max_frame_size_min max_frame_size_max
+          conn_preface
           be16 be24 be32
           hdr_name_off hdr_name_len hdr_value_off hdr_value_len
           handle_to_lo handle_to_hi handle_from))
@@ -25,6 +31,14 @@
           frame_ser_settings frame_ser_push_promise frame_ser_ping
           frame_ser_goaway frame_ser_window_update frame_ser_continuation
           frame_ser_unknown))
+  (import "conn.anl"
+    (only conn_new_ex conn_free conn_set_local_settings conn_feed
+          conn_ev_count conn_ev_type conn_ev_stream conn_ev_flags conn_ev_len
+          conn_ev_aux1 conn_ev_aux2 conn_ev_aux3 conn_ev_data
+          conn_ev_hdr_count conn_ev_hdr_name conn_ev_hdr_value
+          conn_ev_setting_count conn_ev_setting_id conn_ev_setting_value
+          conn_stream_state conn_peer_window conn_begin_stream
+          conn_window_update_local))
 
   ;; ------------------------------------------------------------------
   ;; Return codes (kept in sync with include/anhttp2.h)
@@ -1746,4 +1760,463 @@
     (let ps (bytes.as_string hb (const u64 0) payload_len))
     (let sr (call frame_ser_unknown ftype flags stream ps max_frame_size))
     (return (call frame_build_with_raw sr hb out cap out_len)))
+
+  ;; ------------------------------------------------------------------
+  ;; Connection handles (receive-side state machine + frame builders)
+  ;;
+  ;; The C handle is a 24-byte carrier:
+  ;;   0 inner conn handle, 8 last fed input bytes handle,
+  ;;   16 reserved/size.  The last input copy keeps event DATA/GOAWAY/
+  ;;   unknown-frame offsets resolvable until the next feed/free.
+  ;; ------------------------------------------------------------------
+
+  (fn cw_get_inner
+    (params (cw i64))
+    (ret i64)
+    (effects alloc)
+    (if (le cw (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (return (cast wrap i64 (bytes.load_u64_le cw (const u64 0) (const u64 0)))))
+
+  (fn cw_get_last
+    (params (cw i64))
+    (ret i64)
+    (effects alloc)
+    (if (le cw (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (return (cast wrap i64 (bytes.load_u64_le cw (const u64 8) (const u64 0)))))
+
+  (fn cw_set_last
+    (params (cw i64) (hb i64))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.store_u64_le cw (const u64 8) (cast wrap u64 hb))))
+
+  (fn conn_args_ok
+    (params (max_frame_size u64) (max_header_list_size u64)
+            (max_concurrent_streams u64) (initial_window_size u64))
+    (ret bool)
+    (effects alloc)
+    (if (or (lt max_frame_size (call max_frame_size_min))
+            (gt max_frame_size (call max_frame_size_max)))
+      (do (return (const bool false)))
+      (do))
+    (if (or (gt max_header_list_size (const u64 4294967295))
+            (gt max_concurrent_streams (const u64 4294967295)))
+      (do (return (const bool false)))
+      (do))
+    (if (gt initial_window_size (call max_window_size))
+      (do (return (const bool false)))
+      (do))
+    (return (const bool true)))
+
+  (fn anhttp2_conn_new
+    (doc "Create a receive-side HTTP/2 connection (role 0 client, 1 server) with local limits; returns a handle > 0 or 0 on invalid arguments/allocation failure.")
+    (params (role u64) (max_frame_size u64) (max_header_list_size u64)
+            (max_concurrent_streams u64) (initial_window_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (and (ne role (call role_client)) (ne role (call role_server)))
+      (do (return (const i64 0)))
+      (do))
+    (if (not (call conn_args_ok max_frame_size max_header_list_size
+                max_concurrent_streams initial_window_size))
+      (do (return (const i64 0)))
+      (do))
+    (let ih (call conn_new_ex role max_frame_size max_header_list_size
+               max_concurrent_streams initial_window_size))
+    (if (le ih (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let cw (bytes.new (const u64 24)))
+    (if (le cw (const i64 0))
+      (do
+        (call conn_free ih)
+        (return (const i64 0)))
+      (do))
+    (let sl (bytes.set_len cw (const u64 24)))
+    (if (not sl)
+      (do
+        (bytes.free cw)
+        (call conn_free ih)
+        (return (const i64 0)))
+      (do))
+    (let st (bytes.store_u64_le cw (const u64 0) (cast wrap u64 ih)))
+    (if (not st)
+      (do
+        (bytes.free cw)
+        (call conn_free ih)
+        (return (const i64 0)))
+      (do))
+    (return cw))
+
+  (fn anhttp2_conn_free
+    (doc "Release a connection handle and its event/input copies (<= 0 is a no-op).")
+    (params (conn i64))
+    (ret unit)
+    (effects alloc)
+    (export c)
+    (if (le conn (const i64 0))
+      (do (return (const unit)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (let li (call cw_get_last conn))
+    (if (gt li (const i64 0)) (do (bytes.free li)) (do))
+    (if (gt ih (const i64 0)) (do (call conn_free ih)) (do))
+    (bytes.free conn)
+    (return (const unit)))
+
+  (fn anhttp2_conn_set_local_settings
+    (doc "Configure receiver-side limits (max_frame_size 16384..16777215, initial_window_size <= 2^31-1).")
+    (params (conn i64) (max_frame_size u64) (max_header_list_size u64)
+            (max_concurrent_streams u64) (initial_window_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (not (call conn_args_ok max_frame_size max_header_list_size
+                max_concurrent_streams initial_window_size))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call conn_set_local_settings ih max_frame_size max_header_list_size
+      max_concurrent_streams initial_window_size)
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_preface
+    (doc "Copy the 24-byte HTTP/2 client connection preface into out (buffer semantics).")
+    (params (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call copy_from_string (call conn_preface) out cap out_len)))
+
+  (fn anhttp2_conn_feed
+    (doc "Feed incoming bytes to the connection. Returns ANHTTP2_FEED_OK (0), ANHTTP2_FEED_MORE (1), ANHTTP2_FEED_CONN_ERROR (2), or a negative local error code. Events for this feed are available until the next feed/free.")
+    (params (conn i64) (data (rawptr u8)) (len u64)
+            (consumed_out (rawptr-mut u64))
+            (error_code_out (rawptr-mut u64))
+            (stream_id_out (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (not (ptr.is_null consumed_out))
+      (do (ptr.store consumed_out (const u64 0)))
+      (do))
+    (if (not (ptr.is_null error_code_out))
+      (do (ptr.store error_code_out (const u64 0)))
+      (do))
+    (if (not (ptr.is_null stream_id_out))
+      (do (ptr.store stream_id_out (const u64 0)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (gt len (call max_input_len))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let hb (bytes.new_from_raw data len))
+    (if (le hb (const i64 0))
+      (do (return (call rc_no_memory)))
+      (do))
+    (let oldli (call cw_get_last conn))
+    (let sw (call cw_set_last conn hb))
+    (if (not sw)
+      (do
+        (bytes.free hb)
+        (return (call rc_no_memory)))
+      (do))
+    (if (gt oldli (const i64 0)) (do (bytes.free oldli)) (do))
+    (let buf (bytes.as_string hb (const u64 0) len))
+    (let res (call conn_feed ih buf (const u64 0) len))
+    (let st (get res status))
+    (let cons (get res consumed))
+    (let ec (get res error_code))
+    (let sid (get res stream_id))
+    (drop res)
+    (if (not (ptr.is_null consumed_out))
+      (do (ptr.store consumed_out cons))
+      (do))
+    (if (not (ptr.is_null error_code_out))
+      (do (ptr.store error_code_out ec))
+      (do))
+    (if (not (ptr.is_null stream_id_out))
+      (do (ptr.store stream_id_out sid))
+      (do))
+    (return st))
+
+  (fn conn_ev_ok
+    (params (conn i64) (i u64))
+    (ret bool)
+    (effects alloc)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (const bool false)))
+      (do))
+    (return (lt i (call conn_ev_count ih))))
+
+  (fn anhttp2_conn_event_count
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_ev_count ih)))
+
+  (fn anhttp2_conn_event_type
+    (doc "Event type (ANHTTP2_EV_*); -1 for an invalid handle/index.")
+    (params (conn i64) (i u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const i64 -1)))
+      (do))
+    (return (call conn_ev_type (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_stream
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_stream (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_flags
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_flags (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_len
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_len (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_aux1
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_aux1 (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_aux2
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_aux2 (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_aux3
+    (params (conn i64) (i u64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ev_ok conn i)) (do (return (const u64 0))) (do))
+    (return (call conn_ev_aux3 (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_event_data
+    (doc "Copy the DATA/GOAWAY debug/unknown-frame payload for event i into out.")
+    (params (conn i64) (i u64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (not (call conn_ev_ok conn i))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (let li (call cw_get_last conn))
+    (if (le li (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let buf (bytes.as_string li (const u64 0) (bytes.len li)))
+    (let ds (call conn_ev_data ih i buf))
+    (return (call copy_from_string ds out cap out_len)))
+
+  (fn anhttp2_conn_event_header_count
+    (params (conn i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_ev_hdr_count (call cw_get_inner conn) i)))
+
+  (fn conn_copy_event_header
+    (params (conn i64) (i u64) (j u64) (is_val bool)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (not (call conn_ev_ok conn i))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (let hc (call conn_ev_hdr_count ih i))
+    (if (ge j hc)
+      (do (return (call rc_no_header)))
+      (do))
+    (let hv (if is_val
+               (do (call conn_ev_hdr_value ih i j))
+               (do (call conn_ev_hdr_name ih i j))))
+    (return (call copy_from_string hv out cap out_len)))
+
+  (fn anhttp2_conn_event_header_name
+    (doc "Copy decoded header name j of header event i into out.")
+    (params (conn i64) (i u64) (j u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call conn_copy_event_header conn i j (const bool false)
+              out cap out_len)))
+
+  (fn anhttp2_conn_event_header_value
+    (doc "Copy decoded header value j of header event i into out.")
+    (params (conn i64) (i u64) (j u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call conn_copy_event_header conn i j (const bool true)
+              out cap out_len)))
+
+  (fn anhttp2_conn_event_setting_count
+    (params (conn i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (if (ne (call conn_ev_type ih i) (call ev_settings))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_ev_setting_count ih i)))
+
+  (fn anhttp2_conn_event_setting_id
+    (params (conn i64) (i u64) (j u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (if (ne (call conn_ev_type ih i) (call ev_settings))
+      (do (return (const u64 0)))
+      (do))
+    (if (ge j (call conn_ev_setting_count ih i))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_ev_setting_id ih i j)))
+
+  (fn anhttp2_conn_event_setting_value
+    (params (conn i64) (i u64) (j u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (if (ne (call conn_ev_type ih i) (call ev_settings))
+      (do (return (const u64 0)))
+      (do))
+    (if (ge j (call conn_ev_setting_count ih i))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_ev_setting_value ih i j)))
+
+  (fn anhttp2_conn_event_ping_opaque
+    (doc "64-bit opaque PING payload for event i (0 for other event types).")
+    (params (conn i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0)))
+      (do))
+    (let ih (call cw_get_inner conn))
+    (if (ne (call conn_ev_type ih i) (call ev_ping))
+      (do (return (const u64 0)))
+      (do))
+    (let lo (call conn_ev_aux1 ih i))
+    (let hi (call conn_ev_aux2 ih i))
+    (return (bor lo (shl hi (const u64 32)))))
+
+  (fn anhttp2_conn_stream_state
+    (doc "Stream state (ANHTTP2_ST_*), or -1 for an unknown stream/invalid handle.")
+    (params (conn i64) (stream u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (const i64 -1)))
+      (do))
+    (return (call conn_stream_state ih stream)))
+
+  (fn anhttp2_conn_peer_window
+    (doc "Current send window for stream (0 = connection) in bytes.")
+    (params (conn i64) (stream u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (return (call conn_peer_window ih stream)))
+
+  (fn anhttp2_conn_begin_stream
+    (doc "Open a locally initiated stream and return its id, or 0 when refused/invalid.")
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (const u64 0)))
+      (do))
+    (return (call conn_begin_stream ih)))
+
+  (fn anhttp2_conn_window_update_local
+    (doc "Account for a WINDOW_UPDATE this endpoint will send (replenishes receive windows).")
+    (params (conn i64) (stream u64) (increment u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let okw (call conn_window_update_local ih stream increment))
+    (if okw
+      (do (return (call rc_ok)))
+      (do))
+    (return (call rc_invalid_argument)))
 )

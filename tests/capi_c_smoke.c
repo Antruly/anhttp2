@@ -256,6 +256,109 @@ int main(void) {
     CHECK(anhttp2_frame_parse(NULL, 3, 16384, 1) == 0, "frame NULL input");
     CHECK(anhttp2_frame_parse(frag, 2, 16384, 9) == 0, "frame invalid role");
 
+    /* Connection receive-side state machine. */
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    uint8_t sframe[32], hframe[64], dframe[32], wframe[32], pframe[32];
+    size_t sn = 0, hn = 0, dn = 0, wn = 0, pn = 0;
+    CHECK(anhttp2_frame_build_settings(false, NULL, 0, 16384, 1, sframe,
+                                       sizeof(sframe), &sn) == ANHTTP2_OK &&
+              sn == 9, "settings build empty");
+    CHECK(anhttp2_frame_build_headers(1, false, true, false, 0, false, false,
+                                      0, 0, c1, sizeof(c1), 16384, hframe,
+                                      sizeof(hframe), &hn) == ANHTTP2_OK,
+          "headers build c1");
+    static const uint8_t hi[2] = {'h', 'i'};
+    CHECK(anhttp2_frame_build_data(1, true, false, 0, hi, 2, 16384, dframe,
+                                   sizeof(dframe), &dn) == ANHTTP2_OK,
+          "data build hi");
+    CHECK(anhttp2_frame_build_window_update(0, 123, wframe, sizeof(wframe),
+                                            &wn) == ANHTTP2_OK,
+          "window update build");
+    CHECK(anhttp2_frame_build_ping(false, 0x0102030405060708ULL, pframe,
+                                   sizeof(pframe), &pn) == ANHTTP2_OK,
+          "ping build conn");
+    uint8_t streambuf[512];
+    size_t off = 0;
+    memcpy(streambuf + off, preface, 24); off += 24;
+    memcpy(streambuf + off, sframe, sn); off += sn;
+    memcpy(streambuf + off, hframe, hn); off += hn;
+    memcpy(streambuf + off, dframe, dn); off += dn;
+    memcpy(streambuf + off, wframe, wn); off += wn;
+    memcpy(streambuf + off, pframe, pn); off += pn;
+    anhttp2_conn conn = anhttp2_conn_new(1, 16384, 65536, 100, 65535);
+    CHECK(conn > 0, "conn new");
+    uint64_t consumed = 0xDEAD, errcode = 0xDEAD, evsid = 0xDEAD;
+    int64_t cst = anhttp2_conn_feed(conn, streambuf, off, &consumed,
+                                    &errcode, &evsid);
+    CHECK(cst == ANHTTP2_FEED_OK && consumed == off && errcode == 0 &&
+              evsid == 0, "conn feed ok");
+    CHECK(anhttp2_conn_event_count(conn) == 5, "conn event count 5");
+    CHECK(anhttp2_conn_event_type(conn, 0) == ANHTTP2_EV_SETTINGS &&
+              anhttp2_conn_event_type(conn, 1) == ANHTTP2_EV_HEADERS &&
+              anhttp2_conn_event_type(conn, 2) == ANHTTP2_EV_DATA &&
+              anhttp2_conn_event_type(conn, 3) == ANHTTP2_EV_WINDOW_UPDATE &&
+              anhttp2_conn_event_type(conn, 4) == ANHTTP2_EV_PING,
+          "conn event types");
+    CHECK(anhttp2_conn_event_stream(conn, 1) == 1 &&
+              anhttp2_conn_event_flags(conn, 1) == 4 &&
+              anhttp2_conn_event_header_count(conn, 1) == 4,
+          "conn headers event fields");
+    rc = anhttp2_conn_event_header_name(conn, 1, 0, out, sizeof(out), &n);
+    CHECK(rc == ANHTTP2_OK && n == 7 && memcmp(out, ":method", 7) == 0 &&
+              out[7] == 0, "conn header name copy");
+    rc = anhttp2_conn_event_header_value(conn, 1, 0, out, 1, &n);
+    CHECK(rc == ANHTTP2_ERR_BUFFER_TOO_SMALL && n == 3,
+          "conn header value too small");
+    rc = anhttp2_conn_event_header_value(conn, 1, 0, out, sizeof(out), &n);
+    CHECK(rc == ANHTTP2_OK && n == 3 && memcmp(out, "GET", 3) == 0,
+          "conn header value copy");
+    rc = anhttp2_conn_event_header_value(conn, 1, 4, out, sizeof(out), &n);
+    CHECK(rc == ANHTTP2_ERR_NO_HEADER && n == 0,
+          "conn header index out of range");
+    CHECK(anhttp2_conn_event_flags(conn, 2) == 1,
+          "conn data END_STREAM flag");
+    rc = anhttp2_conn_event_data(conn, 2, payload, sizeof(payload), &n);
+    CHECK(rc == ANHTTP2_OK && n == 2 && memcmp(payload, "hi", 2) == 0,
+          "conn event data copy");
+    rc = anhttp2_conn_event_data(conn, 2, NULL, 0, &n);
+    CHECK(rc == ANHTTP2_ERR_BUFFER_TOO_SMALL && n == 2,
+          "conn event data size query");
+    CHECK(anhttp2_conn_event_stream(conn, 3) == 0 &&
+              anhttp2_conn_event_aux1(conn, 3) == 123,
+          "conn window update event");
+    CHECK(anhttp2_conn_event_ping_opaque(conn, 4) ==
+              0x0102030405060708ULL,
+          "conn ping event");
+    CHECK(anhttp2_conn_stream_state(conn, 1) == ANHTTP2_ST_HALF_CLOSED_REMOTE,
+          "conn stream state half closed remote");
+    CHECK(anhttp2_conn_stream_state(conn, 9) == -1 &&
+              anhttp2_conn_event_type(conn, 99) == -1 &&
+              anhttp2_conn_event_stream(conn, 99) == 0,
+          "conn invalid event/stream accessors");
+    CHECK(anhttp2_conn_peer_window(conn, 0) == 65535 + 123,
+          "conn peer window initial");
+    CHECK(anhttp2_conn_window_update_local(conn, 0, 100) == ANHTTP2_OK &&
+              anhttp2_conn_window_update_local(conn, 0, 0) ==
+                  ANHTTP2_ERR_INVALID_ARGUMENT,
+          "conn window update local");
+    CHECK(anhttp2_conn_feed(conn, NULL, 3, NULL, NULL, NULL) ==
+              ANHTTP2_ERR_INVALID_ARGUMENT,
+          "conn feed NULL data");
+    anhttp2_conn_free(conn);
+    anhttp2_conn_free(0);
+    CHECK(anhttp2_conn_new(2, 16384, 65536, 100, 65535) == 0,
+          "conn invalid role");
+    CHECK(anhttp2_conn_feed(0, NULL, 0, NULL, NULL, NULL) ==
+              ANHTTP2_ERR_INVALID_ARGUMENT,
+          "conn invalid feed handle");
+    rc = anhttp2_conn_preface(NULL, 0, &n);
+    CHECK(rc == ANHTTP2_ERR_BUFFER_TOO_SMALL && n == 24,
+          "conn preface size query");
+    uint8_t pfbuf[25];
+    rc = anhttp2_conn_preface(pfbuf, sizeof(pfbuf), &n);
+    CHECK(rc == ANHTTP2_OK && n == 24 && memcmp(pfbuf, preface, 24) == 0 &&
+              pfbuf[24] == 0, "conn preface copy");
+
     CHECK(anhttp2_error_name(6, out, sizeof(out), &n) == ANHTTP2_OK &&
               n == 16 && memcmp(out, "FRAME_SIZE_ERROR", 16) == 0,
           "error name");
