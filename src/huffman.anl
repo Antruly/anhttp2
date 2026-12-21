@@ -300,10 +300,9 @@
           (do (return (const bool false)))
           (do)))
       (do))
-    (let sl0 (bytes.set_len hb need))
-    (if (not sl0)
-      (do (return (const bool false)))
-      (do))
+    ;; Write decoded bytes through the raw data pointer and publish the length
+    ;; at the end with a same-buffer append, avoiding the zero-fill that
+    ;; bytes.set_len performs on capacity growth.
     (let baddr (bytes.data_addr hb))
     (if (eq baddr (const u64 0))
       (do (return (const bool false)))
@@ -453,8 +452,13 @@
                         (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 ssym)))
                         (set oidx (add oidx (const u64 1))))
                       (do (set ok (const bool false))))))))))))
-    (let trf (bytes.truncate hb oidx))
-    (drop trf)
+    (let oout (sub oidx start))
+    (if (gt oout (const u64 0))
+      (do
+        (let srcp (unsafe (ptr.from_u64 u8 (add baddr start))))
+        (let ap (unsafe (bytes.append_raw hb srcp oout)))
+        (drop ap))
+      (do))
     (return ok))
 
   (fn huffman_decode_into
