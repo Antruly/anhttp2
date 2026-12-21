@@ -39,7 +39,10 @@ anhttp2 用纯 AnLang 实现 HTTP/2 帧层、HPACK 头压缩、HTTP 语义校验
 make check
 make build
 make test          # logic_test、RFC 向量、差分、split、fuzz
+make lib           # C ABI 共享库 build/libanhttp2.so
+make capi-test     # C ABI ctypes 冒烟 + C11 冒烟
 make bench         # 五套实现交替基准（需要开发期参考物）
+make bench-capi    # 同一消息集上的 C ABI 微基准
 ```
 
 工具链默认指向本机 AnLangCode checkout（`/home/zwy/projects/AnLangCode/build/anlangc`
@@ -103,6 +106,22 @@ payload 零拷贝引用本次 feed 的 buffer；跨 feed 拼帧的内部缓冲�
 header list 事件；HPACK 错误为连接级 COMPRESSION_ERROR，语义错误为流级
 PROTOCOL_ERROR。
 
+### C ABI（`include/anhttp2.h`、`src/capi.anl`）
+
+`make lib` 构建 `build/libanhttp2.so`，导出 88 个 `anhttp2_*` C 符号，供
+C/C++ 消费者（例如 libuvcpp 的 HTTP/2 层）使用：HPACK 编解码器句柄与结果访问器、
+动态表/头列表大小限制与大小更新、通过 `hpack_enc_encode_flags` 支持的
+never-indexed/敏感头与 without-index 标志；全部标准帧及未知帧的解析字段/
+settings/payload 访问器与帧构建器；接收侧连接状态机（`conn_new`/`conn_feed`
+产生 DATA、HEADERS、SETTINGS、PING、GOAWAY、PRIORITY、RST_STREAM、
+WINDOW_UPDATE、未知帧和流错误事件，以及流状态/窗口/本地流 id 辅助函数）。
+输出采用与 anhttp1/anjson 一致的调用方缓冲区语义（size query、
+`BUFFER_TOO_SMALL` 返回所需长度、可选结尾 NUL），`anhttp2_error_name` /
+`anhttp2_hpack_error_name` 提供错误名。句柄为单线程对象；AnLang 运行时全局
+分配无锁，多线程需外部加锁或每线程隔离运行时。`ldd` 只依赖 libc。接收侧
+API 尚无发送队列/发送侧流状态；所有权、错误码、完整符号表及 libuvcpp 集成
+缺口见 [docs/C_API.md](docs/C_API.md)。
+
 ## 合规与测试
 
 - `tests/logic_test.anl`：RFC 7541 Appendix C 编解码逐字节断言、Huffman 边界、
@@ -117,7 +136,12 @@ PROTOCOL_ERROR。
   split 全部一致。
 - `tests/fuzz_test.py`：301 条随机连接流 split 一致、1500 条随机 HPACK 块、
   600 条 Huffman 往返、800 条随机 Huffman 输入。
-- 白名单、RFC 引用与已知限制见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+- `tests/capi_smoke.py`（ctypes，14,611 项检查）与 `tests/capi_c_smoke.c`
+  （89 项检查）：HPACK 向量/错误/表更新/标志、帧解析构建往返与错误路径、
+  连接事件/split/前言/流/窗口行为、无效句柄与缓冲区语义；HPACK 和帧结果与
+  现有 `build/anhttp2` CLI 路径交叉核对。
+- 白名单、RFC 引用与已知限制见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)；
+  C ABI 细节见 [docs/C_API.md](docs/C_API.md)。
 
 ## 基准测试
 

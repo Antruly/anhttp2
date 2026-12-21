@@ -34,9 +34,11 @@ CARGO ?= cargo
 
 CPU ?= native
 BUILD := build
+LIBSRC := src/capi.anl src/model.anl src/tables.anl src/huffman.anl \
+          src/frame.anl src/hpack.anl src/http.anl src/conn.anl
 
 .PHONY: all prepare check build build-baseline build-diff build-bench \
-        test diff-test split-test bench clean
+        test diff-test split-test bench lib capi-smoke capi-test bench-capi clean
 
 all: build
 
@@ -48,6 +50,7 @@ check:
 	@for f in src/model.anl src/util.anl src/tables.anl src/huffman.anl \
 	          src/frame.anl src/hpack.anl src/http.anl src/conn.anl; do \
 	  $(ANLANGC) check $$f || exit 1; done
+	$(ANLANGC) check src/capi.anl
 	@if [ -f tests/logic_test.anl ]; then $(ANLANGC) check tests/logic_test.anl; fi
 	@if [ -f tests/bench/bench_anhttp2.anl ]; then $(ANLANGC) check tests/bench/bench_anhttp2.anl; fi
 
@@ -92,6 +95,31 @@ build-bench: prepare
 	$(ANLANGC) build --cpu native tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2
 	$(ANLANGC) build --cpu baseline tests/bench/bench_anhttp2.anl -o $(BUILD)/bench_anhttp2_baseline
 	$(ANLANGC) build --cpu native src/main.anl -o $(BUILD)/anhttp2
+
+lib: $(BUILD)/libanhttp2.so
+
+$(BUILD)/libanhttp2.so: $(LIBSRC) include/anhttp2.h | prepare
+	$(ANLANGC) build --shared src/capi.anl -o $@
+
+capi-smoke: build lib
+	python3 tests/capi_smoke.py
+
+capi-test: capi-smoke
+	@if command -v $(CC) >/dev/null 2>&1; then \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_c_smoke.c \
+			-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_c_smoke && \
+		./$(BUILD)/capi_c_smoke; \
+	else \
+		echo "capi-test: C compiler '$(CC)' not found; skipped C smoke"; \
+	fi
+
+bench-capi: lib prepare
+	$(CC) -O3 -g -fno-ipa-cp -fno-ipa-cp-clone -Iinclude tests/bench/bench_capi.c \
+		-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/bench_capi
+	@if [ ! -f tests/bench/messages.bin ]; then \
+		python3 tests/bench/messages.py tests/bench/messages.bin || exit 1; \
+	fi
+	python3 tests/bench/bench_capi.py
 
 test: build build-diff
 	./tests/run_tests.sh

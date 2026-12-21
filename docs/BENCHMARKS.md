@@ -551,3 +551,57 @@ the memory advantage over hidi (3,556 KB) and near nghttp2 (1,872-1,996 KB).
    buffer (no compiler change needed). hidi's unaligned scalar loop is the
    remaining baseline; a 64-byte vector primitive would only matter if hidi
    were also aligned.
+
+## C ABI microbenchmark (not HttpArena)
+
+Round-6 C ABI work adds `tests/bench/bench_capi.c` and `tests/bench/bench_capi.py`
+(`make bench-capi`), measuring C ABI calls on the same
+`tests/bench/messages.bin` bundle as the five-column benchmark. This is a C ABI
+microbenchmark, **not** an HttpArena end-to-end result, and it was not used to
+change the five-column workloads or rules.
+
+Methodology:
+
+- 9 alternating rounds (`ROUNDS=9` default), `taskset -c 0` when available;
+  cells show median ns/op for the C ABI path and Callgrind Ir/op for the
+  measured helper. Host was shared during the run, so absolute ns values vary.
+- C ABI calls copy inputs into private buffers/result carriers and copy header
+  names/values into caller buffers, matching the documented ownership model.
+  `hpack_decode_*_full` creates a decoder per operation and frees it;
+  `hpack_decode_*_reuse` reuses one decoder. `hpack_encode_*` keeps one
+  persistent encoder and uses a large caller buffer (direct encode path).
+  `frame_parse_small`/`frame_build_small` report per frame (20-frame bundle
+  pass); `data_16k_parse` copies the 16 KB input internally, and
+  `data_16k_parse_copy` additionally copies the DATA span through
+  `anhttp2_frame_data()`.
+- The `direct anhttp2` column is `build/bench_anhttp2` on the same bundle
+  (zero-copy AnLang API); `data_16k` direct is omitted because that benchmark
+  includes its SIMD checksum workload rather than a bare parse. `-` means no
+  directly comparable direct workload.
+- Ir was collected with `valgrind --tool=callgrind --collect-atstart=no
+  --toggle-collect=<helper> --iters 1 --warmup 0`; the C benchmark binary is
+  compiled with `-O3 -g -fno-ipa-cp -fno-ipa-cp-clone` so helper symbols are
+  not cloned and remain toggle-collect targets.
+
+| workload | C ABI ns/op | C ABI Ir/op | direct anhttp2 ns/op | C ABI/direct |
+| --- | ---: | ---: | ---: | ---: |
+| hpack_decode_browser_full | 5478.5 | 44159 | 3807.0 | 1.44x |
+| hpack_decode_browser_reuse | 5419.5 | 40550 | 3807.0 | 1.44x |
+| hpack_decode_100_full | 29260.2 | 239051 | 17965.1 | 1.63x |
+| hpack_decode_100_reuse | 31396.2 | 235317 | 17965.1 | 1.75x |
+| hpack_encode_browser | 903.8 | 36893 | 274.4 | 3.29x |
+| hpack_encode_100 | 17872.9 | 231024 | 13614.6 | 1.31x |
+| frame_parse_small | 100.8 | 1102 | 6.8 | 14.90x |
+| frame_build_small | 229.1 | 1728 | - | - |
+| data_16k_parse | 737.6 | 20439 | - | - |
+| data_16k_parse_copy | 1576.9 | 37731 | - | - |
+
+Observations: HPACK decode/encode C ABI overhead comes mostly from input copy,
+result/header carrier allocation and caller-buffer header copies (1.3x-3.3x
+vs direct for the large workloads, with `hpack_encode_browser` dominated by
+per-call header body copy). Per-frame parse is dominated by per-call input
+copy/carrier allocation (`frame_parse_small` is 14.9x direct; the 16 KB frame
+parse similarly pays an internal 16 KB input copy, and `data_16k_parse_copy`
+adds a second 16 KB copy through the data accessor). These are documented C
+ABI ownership costs; a future zero-copy ABI needs explicit input
+pinning/lifetime rules (see `docs/C_API.md` integration gaps).
