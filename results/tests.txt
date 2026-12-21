@@ -1,0 +1,7 @@
+logic_test: ok
+rfc_test: C.1-C.4 decode vectors, C.5/C.6 update/continuation, exact encode ok
+frame diff: skipped (verilith oracle missing)
+hpack diff: skipped (oracles missing)
+summary: frame 0/0 match (0 whitelisted, 0 unexpected), hpack nghttp2 0/0 hidi 0/0, encode 0/0
+split_test: 9 corpus cases, 744 split feeds identical
+fuzz_test: 301 conn streams split-equal, 1500 random hpack blocks, 600 huffman roundtrips, 800 random huffman decoded

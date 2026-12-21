@@ -1,0 +1,7 @@
+workload,anhttp2_median_ns,anhttp2_min_ns,nghttp2_median_ns,nghttp2_min_ns,nghttp2_over_anhttp2
+flow_request_response,682.78,645.23,1024.2,976.09,1.5
+flow_request_response_1k,844.71,810.04,1305.58,1255.46,1.546
+flow_small_window,3057.34,2883.41,4440.08,4238.79,1.452
+flow_large_stream,4795.74,4569.23,2146.54,2085.06,0.448
+flow_push_promise,1353.55,1292.15,2027.67,1930.12,1.498
+flow_close_rst,430.72,413.41,224.61,208.91,0.521

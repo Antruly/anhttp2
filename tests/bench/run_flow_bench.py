@@ -32,6 +32,7 @@ def run(impl):
 def main():
     samples = {n: {"anhttp2": [], "nghttp2": []} for n in NAMES}
     iters = {}
+    load0 = open("/proc/loadavg").read().strip()
     for r in range(ROUNDS):
         order = ["anhttp2", "nghttp2"] if r % 2 == 0 else ["nghttp2", "anhttp2"]
         for impl in order:
@@ -40,6 +41,15 @@ def main():
                 it, ns = res[n]
                 iters[n] = it
                 samples[n][impl].append(ns / it)
+    load1 = open("/proc/loadavg").read().strip()
+    raw_path = os.environ.get("RAW_JSON", "")
+    if raw_path:
+        import json
+        with open(raw_path, "w") as f:
+            json.dump({"rounds": ROUNDS, "iters": ITERS,
+                       "pinned_core": 0 if os.environ.get("NO_TASKSET", "") == "" else None,
+                       "loadavg_start": load0, "loadavg_end": load1,
+                       "samples_ns_per_op": samples}, f, indent=2)
     print(f"Full-flow benchmark: {ROUNDS} alternating rounds, iters={ITERS}, "
           f"pinned_core={'0' if os.environ.get('NO_TASKSET', '') == '' else None}")
     print("| workload | anhttp2 ns/op | nghttp2 ns/op | nghttp2/anhttp2 | ops |")

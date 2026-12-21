@@ -114,7 +114,7 @@ PROTOCOL_ERROR。
 
 ### C ABI（`include/anhttp2.h`、`src/capi.anl`）
 
-`make lib` 构建 `build/libanhttp2.so`，导出 144 个 `anhttp2_*` C 符号，供
+`make lib` 构建 `build/libanhttp2.so`，导出 146 个 `anhttp2_*` C 符号，供
 C/C++ 消费者（例如 libuvcpp 的 HTTP/2 层）使用：HPACK 编解码器句柄与结果访问器、
 动态表/头列表大小限制与大小更新、通过 `hpack_enc_encode_flags` 支持的
 never-indexed/敏感头与 without-index 标志；全部标准帧及未知帧的解析字段/
@@ -156,10 +156,11 @@ WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY 提交、自动 ACK 与窗口更新策�
   RST_STREAM/GOAWAY（含连接错误自动 GOAWAY）、部分 poll 重试、HPACK 动态表
   大小同步以及错误/无效句柄路径；输出帧/块还用独立帧/HPACK 访问器核对。
   使用 `make capi-driver-test`（也包含在 `make capi-test` 中）运行。
-- `tests/capi_feature_smoke.py`（ctypes，522 项检查）与
-  `tests/capi_c_feature_smoke.c`（C11，15 项检查）：extended CONNECT、server
+- `tests/capi_feature_smoke.py`（ctypes，688 项检查）与
+  `tests/capi_c_feature_smoke.c`（C11，18 项检查）：extended CONNECT、server
   push、padded DATA/HEADERS 与流控精确扣减、1xx/cookie/重复头、graceful
-  shutdown/drain、SETTINGS 超时、ALTSVC/ORIGIN/PRIORITY_UPDATE、RFC 9218 解析、
+  shutdown/drain、SETTINGS 超时、ALTSVC/ORIGIN/PRIORITY_UPDATE、RFC 9218 解析
+  与 urgency/incremental/公平调度、可选 AUTO_RST_STREAM 与 cookie 拆分、
   stream user_data/close 事件、借用视图与批量事件读取。
 - `tests/capi_leak_test.c`（`make capi-leak-test`）：0/1 KiB/16 KiB body 与
   10 万次 1 字节请求循环预热后 RSS 增长 0 KB；`conn_free` 后 RSS 回落。
@@ -176,26 +177,30 @@ WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY 提交、自动 ACK 与窗口更新策�
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-第七轮（全功能分支）结果见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)：
-对 nghttp2 在高负载共享主机的一轮采集中 8/9 ≥2.27x（`hpack_encode_browser`
-2.15x；同分支较早采集为 2.31x-5.18x）；对 hidi，`huffman_decode` 字符串 API
-1.80x，调用方缓冲 `huffman_decode_into` 模式 **2.28x**（已披露口径），
-`data_16k` **1.59x**（校验和/harness 限制，未达 2x，未改负载/迭代/校验和语义）。
-新增 `make bench-flow` 完整流程基准（请求/响应、1 KiB body、小窗口流控、
-32 KiB 大流、push promise、RST close）：无 body/小窗口/push 持平或略快，
-32 KiB 大流与 RST close 较慢（C ABI DATA 拷贝 vs nghttp2 data provider、控制帧
-分配拷贝），数字如实在文档列出。C ABI `frame_parse_small` 开销从
-100.8 ns / 14.90x direct 降到高负载下 68.9 ns / 11.95x（较轻负载 47.1 ns /
-7.74x，Ir/op 720）。`make capi-leak-test` 各场景预热后 RSS 增长 0 KB
-（100k 次请求修复前 3.6→41.5 MiB）。h2spec 2.6.0 h2c 146/146。
+第八轮（最终性能收尾，`3 x 15` 交替轮次、`taskset -c 0`、主机负载约 7-9；原始
+JSON/CSV 位于 `results/`）结果见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)：
+对 nghttp2 **9/9 均 ≥2.34x**（2.34x-4.62x）；对 hidi 6/9 ≥2x，
+`huffman_decode` 1.81x、`data_16k` 1.67x（校验和/u8x32 上限）、
+`request_stream` 1.70x（hidi 为缩减范围下界）未达 2x；未改动负载、迭代、
+消息集或校验和语义。45 轮完整流程基准中 request/response、1 KiB、
+小窗口与 push 对 nghttp2 为 1.45x-1.55x；32 KiB 大流 0.45x（C ABI 语义
+要求三次拷贝 vs nghttp2 一次 data provider 拷贝），RST close 0.52x
+（每操作 AnLang/事件开销）。峰值 RSS 10,748 KB（anhttp2 native；
+nghttp2 1,808-1,988 KB，hidi 3,712 KB）。`make capi-leak-test` 各场景预热后
+RSS 增长 0 KB（含 100k 次 1 字节请求；修复前 3.6→41.5 MiB）。C ABI
+`frame_parse_small` 为 65.9 ns / 11.35x direct（Ir/op 710，较 720 下降）；
+`hpack_encode_browser` C ABI 657.3 ns。h2spec 2.6.0 h2c 146/146。
+数字均为实测，不写“全面超越”。
 
 ## 状态
 
 pre-1.0。接收与双向驱动、HTTP 语义、server push、padding、graceful
-shutdown、扩展帧、RFC 9218 解析、C ABI 借用视图/批量事件与 h2spec 146/146
-均已实现并测试。剩余限制：优先级调度仍为 FIFO（无加权依赖调度）、无 C
-回调函数指针层（采用显式事件契约）、收到 stream error 不自动发 RST_STREAM、
-发送侧 HTTP 语义校验保持基础范围。详见 [CHANGELOG.md](CHANGELOG.md) 与
+shutdown、扩展帧、RFC 9218 解析与受流控阻塞出站 DATA 的简化
+urgency/incremental 调度、可选自动 RST_STREAM 与 cookie 拆分、C ABI 借用
+视图/批量事件与 h2spec 146/146 均已实现并测试。剩余限制：无 RFC 7540
+依赖树/权重调度器，不自动解析/应用 `priority` 头或 PRIORITY_UPDATE 负载
+（需显式调用优先级 API），无 C 回调函数指针层（采用显式事件契约），发送侧
+HTTP 语义校验保持基础范围。详见 [CHANGELOG.md](CHANGELOG.md) 与
 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 许可证

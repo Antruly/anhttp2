@@ -5,7 +5,7 @@ other runtimes that need HTTP/2 framing, HPACK and a full sans-IO
 connection driver (receive-side events plus outgoing queue, HPACK encoder,
 stream/flow-control state and automatic ACKs) without embedding the AnLang
 toolchain. The implementation lives in
-[`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 144
+[`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 146
 plain C symbols with the `anhttp2_` prefix. Public declarations are in
 [`include/anhttp2.h`](../include/anhttp2.h) (`extern "C"` guards included).
 
@@ -136,7 +136,7 @@ still reports `9 + header_length` for a complete stream-error frame.
 
 ## Exported symbols
 
-All 144 exported symbols use the `anhttp2_` prefix:
+All 146 exported symbols use the `anhttp2_` prefix:
 
 ```text
 # HPACK and error names (21)
@@ -206,7 +206,7 @@ anhttp2_conn_submit_response, anhttp2_conn_submit_rst_stream
 anhttp2_conn_submit_settings, anhttp2_conn_submit_settings_ack
 anhttp2_conn_submit_window_update
 
-# Full-feature extensions (29)
+# Full-feature extensions (31)
 anhttp2_conn_set_local_setting, anhttp2_conn_set_options, anhttp2_conn_get_options
 anhttp2_conn_stream_set_user_data, anhttp2_conn_stream_user_data
 anhttp2_conn_event_stream_user_data, anhttp2_conn_event_get
@@ -221,6 +221,7 @@ anhttp2_conn_set_settings_timeout, anhttp2_conn_get_settings_timeout
 anhttp2_conn_set_clock_ms, anhttp2_conn_check_settings_timeout
 anhttp2_conn_submit_altsvc, anhttp2_conn_submit_origin
 anhttp2_conn_submit_priority_update, anhttp2_priority_parse
+anhttp2_conn_set_stream_priority, anhttp2_conn_get_stream_priority
 ```
 ## HPACK
 
@@ -419,9 +420,10 @@ events keep their existing semantics and `anhttp2_conn_feed()` return values.
   `GOAWAY_SENT`, `GOAWAY_RECEIVED`, `ERROR`.
 - `anhttp2_conn_set_auto(conn, flags)` / `anhttp2_conn_get_auto(conn)` control
   `ANHTTP2_AUTO_SETTINGS_ACK` (1), `ANHTTP2_AUTO_PING_ACK` (2),
-  `ANHTTP2_AUTO_WINDOW_UPDATE` (4), `ANHTTP2_AUTO_GOAWAY` (8). The default is
-  all four (15); `0` makes all policy explicit. Automatic actions are evaluated
-  after each feed and only enqueue outgoing bytes:
+  `ANHTTP2_AUTO_WINDOW_UPDATE` (4), `ANHTTP2_AUTO_GOAWAY` (8) and opt-in
+  `ANHTTP2_AUTO_RST_STREAM` (16). The default is the first four (15); `0`
+  makes all policy explicit. Automatic actions are evaluated after each feed
+  and only enqueue outgoing bytes:
   - non-ACK SETTINGS queues an empty SETTINGS ACK when auto-settings is on and
     the feed did not end in a connection error; explicit API:
     `anhttp2_conn_submit_settings_ack()`;
@@ -432,8 +434,10 @@ events keep their existing semantics and `anhttp2_conn_feed()` return values.
   - a connection error queues GOAWAY with the last processed peer stream id,
     the error code and empty debug data via `anhttp2_conn_submit_goaway(conn,
     last_stream_id, error_code, debug, debug_len)`; explicit calls mark
-    `GOAWAY_SENT` and refuse later new local streams. There is no automatic
-    RST_STREAM on `STREAM_ERROR` events; the caller observes events and submits
+    `GOAWAY_SENT` and refuse later new local streams;
+  - with `ANHTTP2_AUTO_RST_STREAM` set, each received `STREAM_ERROR` queues an
+    RST_STREAM carrying the event's error code (the stream is already removed);
+    without it the caller observes the event and submits
     `anhttp2_conn_submit_rst_stream(conn, stream_id, error_code)`.
 - `anhttp2_conn_error_code(conn)` returns the sticky connection error code
   (`0` none, `1..13`, `-1` invalid handle) and `anhttp2_conn_last_error(conn)`
@@ -583,7 +587,11 @@ local settings is unchanged.
   `ANHTTP2_EV_STREAM_CLOSE` (type 12) events emitted when a stream is removed:
   event stream id, `aux1` = error code (`0` normal end/RST NO_ERROR, or HTTP/2
   code/stream error), and `event_stream_user_data()` carries the stored
-  user_data. Default options are 0 to keep older event consumers unchanged.
+  user_data. `ANHTTP2_OPT_SPLIT_COOKIE` (bit 1) makes send-side header
+  submission split `cookie` field values at `;` boundaries into separate
+  `cookie` header fields (leading SP/HTAB after `;` trimmed; empty segments
+  skipped), charging the header-list-size budget per emitted field; default
+  options are 0 so older event consumers and cookie wire bytes are unchanged.
 - **Padded submission and exact flow control.**
   `anhttp2_conn_submit_data_padded(conn, stream, data, len, end_stream, padded,
   pad_len)` and `anhttp2_conn_submit_headers_padded(conn, stream, headers,
@@ -655,9 +663,16 @@ local settings is unchanged.
   enable `NO_RFC7540_PRIORITIES=1`, len <=16380). `anhttp2_priority_parse`
   parses RFC 9218 Priority field values (`u=0..7`, `i`, `i=?0/?1`) into
   urgency (default 3) and incremental (default 0), returning `0` valid or `-1`
-  malformed. Unknown frame types still surface as `ANHTTP2_EV_UNKNOWN` with
-  raw payload; scheduling remains FIFO/per-stream ordered (no weighted
-  dependency scheduler).
+  malformed. `anhttp2_conn_set_stream_priority(conn, stream, urgency,
+  incremental)` / `anhttp2_conn_get_stream_priority(...)` configure an active
+  stream's outbound scheduling state (urgency 0..7, incremental 0/1; defaults
+  3 and 0). When flow control blocks pending DATA on multiple streams,
+  `outgoing_len`/`poll`/`feed` serialize one eligible DATA entry per flush:
+  lower urgency first, non-incremental before incremental at equal urgency,
+  then round-robin by last-served sequence; this is a simplified RFC 9218
+  urgency scheduler (no RFC 7540 dependency tree or weight scheduling;
+  PRIORITY frames remain serialized/metadata only). Unknown frame types still
+  surface as `ANHTTP2_EV_UNKNOWN` with raw payload.
 - **Reuse and C ABI overhead.** `anhttp2_conn_feed` reuses one connection-owned
   input buffer (and a connection-owned leftover bytes buffer for split frames);
   header submission and HPACK encoder encode reuse scratch bytes/vec buffers;
@@ -688,23 +703,28 @@ before.
 
 Remaining gaps and unsupported items:
 
-1. **Priority scheduling.** PRIORITY frames and RFC 9218 Priority field
-   parsing/PRIORITY_UPDATE events are supported, but the outbound pending queue
-   is FIFO per stream/control order; there is no weighted dependency tree or
-   RFC 9218 urgency scheduler.
+1. **Priority scheduling scope.** Simplified RFC 9218 urgency/incremental
+   scheduling with round-robin tie-break is implemented for blocked outbound
+   DATA via `anhttp2_conn_set_stream_priority`; PRIORITY frames are still parsed
+   and emitted without an RFC 7540 dependency tree or weighted scheduler, and
+   `priority` header/PRIORITY_UPDATE payloads are not applied automatically
+   (the application parses them with `anhttp2_priority_parse` and sets stream
+   state explicitly).
 2. **Send-side HTTP semantics remain intentionally partial.** Syntax, flags,
    order, header-list size, extended CONNECT gating/`:protocol` token gating and
    basic 1xx/padding rules are checked; required pseudo headers, request/response
    content-length validation and full WebSocket handshake state are receiver
    validation/application concerns (`COMPLIANCE.md`).
 3. **Callbacks/options contract.** There is no C function-pointer callback API;
-   the explicit event-pull contract adds `anhttp2_event` batch reads, borrowed
-   views and connection options (`ANHTTP2_OPT_STREAM_CLOSE_EVENTS`).
-4. **No automatic RST_STREAM for received stream errors.** The driver reports
-   `ANHTTP2_EV_STREAM_ERROR`/user_data close events; callers submit RST_STREAM
-   (or encode raw frames) when their role requires one.
-5. **Cookie handling.** Duplicate `cookie` header lines are preserved
-   unchanged; the library does not split/coalesce them automatically.
+   the explicit event-pull contract provides `anhttp2_event` batch reads,
+   borrowed views, stream user_data/close events, automatic policy flags and
+   options (`ANHTTP2_OPT_STREAM_CLOSE_EVENTS`, `ANHTTP2_OPT_SPLIT_COOKIE`).
+4. **Automatic RST_STREAM is opt-in.** `ANHTTP2_AUTO_RST_STREAM` (bit 4) queues
+   RST_STREAM for received stream errors; the default auto mask stays 15 for
+   compatibility. Without the flag callers submit RST_STREAM themselves.
+5. **Cookie handling.** Receive-side duplicate `cookie` lines are preserved
+   unchanged; opt-in send-side splitting (`ANHTTP2_OPT_SPLIT_COOKIE`) splits
+   `cookie` values at `;`; there is no automatic coalescing.
 6. **Closed-stream classification history.** A bounded 64-entry recent-closed
    ring distinguishes END_STREAM-closed, RST-closed and never-opened smaller
    stream ids for HEADERS error classification; older closed ids are treated as

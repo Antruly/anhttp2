@@ -23,6 +23,26 @@ Entries are generated from conventional commit subjects.
   HEADERS error classification with a bounded recent-closed ring.
 - Full-flow benchmark vs nghttp2 sessions (`make bench-flow`), library-driven
   h2spec server/test scripts, C leak/RSS and feature regression tests.
+- Simplified RFC 9218 urgency/incremental scheduling of blocked outbound DATA
+  with round-robin tie-break; `anhttp2_conn_set_stream_priority` /
+  `anhttp2_conn_get_stream_priority` C ABI, default urgency 3.
+- Opt-in `ANHTTP2_AUTO_RST_STREAM` (bit 4) queues RST_STREAM for received
+  stream errors; opt-in `ANHTTP2_OPT_SPLIT_COOKIE` splits send-side cookie
+  values at `;` boundaries.
+
+### Changed
+
+- Driver fast path serializes control/HEADERS/PUSH_PROMISE/unblocked DATA
+  directly into the outgoing queue; blocked DATA remainders keep owned copies.
+  Small stream tables scan linearly and rebuild the hash table past 8 streams.
+- HPACK encoder uses direct static name/exact tables; frame headers pack into
+  one append plus two raw stores.
+- C ABI carriers use raw pointer loads/stores and reserved vector appends.
+- Huffman decode fast-loop condition trimmed and bounded result copy kept;
+  the data_16k checksum folds edge lanes with masked SIMD loads.
+- C ABI exports 146 `anhttp2_*` symbols; feature regression tests now cover
+  688 ctypes + 18 C checks including scheduling/fairness, auto RST and cookie
+  splitting.
 
 - Frame layer: 9-byte header plus DATA, HEADERS, PRIORITY, RST_STREAM,
   SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION and unknown

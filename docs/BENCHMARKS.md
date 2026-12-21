@@ -8,6 +8,9 @@
 - Alternating rounds: `ROUNDS=15`, `REPEATS=3` = 45 samples per tool/workload;
   cells show median / min ns per operation. JSON output of
   `tests/bench/run_bench.py` contains the full sample statistics.
+- Round-8 capture context: shared host load average ~7-9 (other jobs active),
+  `taskset -c 0`, `ulimit -v 2000000`; raw primary/flow/CAPI JSON, CSV, logs
+  and host-load records are saved under `results/`.
 - Compilers:
   - `nghttp2_o3`: `clang -O3` linking nghttp2 1.72.0 `libnghttp2.a`
   - `nghttp2_native`: `clang -O3 -march=native`
@@ -58,6 +61,70 @@ Notes on口径 (methodology):
   the runtime `args`/`file`/`time` builtins directly and a 32-byte SIMD XOR
   checksum; workloads, iteration counts and measured work are unchanged.
 
+## Results (round 8, final performance close-out, 3 x 15 alternating rounds, median ns/op)
+
+Branch `perf/full-http2-2x` after the driver/C ABI optimization and simplified
+RFC 9218 scheduling work. Host load average ~7-9 on the shared machine;
+`taskset -c 0`, `ulimit -v 2000000`. Raw samples/statistics and host metadata
+are in `results/primary_r3x15.json` / `.csv` and `results/host_primary.txt`;
+flow and C ABI raw captures are in `results/flow_r45_i2000.*` and
+`results/capi_r45.*`.
+
+| workload | nghttp2 -O3 (ns) | nghttp2 native (ns) | hidi (ns) | anhttp2 native (ns) | anhttp2 baseline (ns) | nghttp2/anhttp2 | hidi/anhttp2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| hpack_decode_browser | 5205.4 | 5249.1 | 4564.5 | 2087.8 | 2228.0 | 2.49x | 2.19x |
+| hpack_decode_100 | 31985.3 | 32002.5 | 35154.6 | 13179.6 | 13714.8 | 2.43x | 2.67x |
+| hpack_encode_browser | 654.0 | 641.3 | 624.6 | 246.5 | 256.2 | 2.65x | 2.53x |
+| hpack_encode_100 | 23831.0 | 24002.0 | 25186.1 | 9627.8 | 10133.3 | 2.48x | 2.62x |
+| huffman_decode | 22631.2 | 22644.0 | 17496.2 | 9659.7 | 10384.9 | 2.34x | 1.81x |
+| frame_parse_small | 13.1 | 13.2 | 29.7 | 5.5 | 5.5 | 2.39x | 5.40x |
+| data_16k | 626.4 | 427.0 | 262.2 | 156.7 | 243.0 | 4.00x | 1.67x |
+| request_stream | 1882.7 | 1862.1 | 694.8 | 407.9 | 398.4 | 4.62x | 1.70x |
+| headers_block | 41355.1 | 41072.3 | 37509.6 | 16052.3 | 16758.1 | 2.58x | 2.34x |
+
+Peak RSS (KB): nghttp2_o3=1808, nghttp2_native=1988, hidi=3712,
+anhttp2_native=10748, anhttp2_baseline=10680. Per-tool min ns values and
+medians are in `results/primary_r3x15.csv`; all 45 samples per tool/workload
+are aggregated in `results/primary_r3x15.json`.
+
+Round-8 changes (no workload, message set, iteration count or checksum
+semantics was changed):
+
+- Driver fast path: control frames, HEADERS, PUSH_PROMISE and unblocked DATA
+  are serialized directly into the outgoing queue; only flow-blocked DATA
+  remainders keep an owned copy. Blocked DATA scheduling is O(n) per flush by
+  urgency/incremental/round-robin. Small stream tables (<=8) scan linearly and
+  rebuild the hash table past 8 streams. `frame_write_header` packs one append
+  plus two raw stores.
+- HPACK encoder uses direct static exact/name lookups; C ABI carriers use raw
+  pointer loads/stores, reserved span vector appends and inlined record loads.
+- `huffman_decode` fast loop drops an invariant `ok` check; `data_16k` head/tail
+  checksum lanes are folded with masked 32-byte SIMD loads and share the main
+  fold (same checksum semantics; parity verified across lengths/offsets/base
+  alignments).
+
+Target status (round 8, measured honestly):
+
+- **vs nghttp2**: **9/9 >= 2.34x** (median ratios 2.34x-4.62x; lowest
+  `huffman_decode` 2.34x, `frame_parse_small` 2.39x), meeting the >=2.27x
+  requirement.
+- **vs hidi**: **6/9 >= 2x** (`hpack_decode_100` 2.67x,
+  `hpack_encode_browser` 2.53x, `hpack_encode_100` 2.62x,
+  `frame_parse_small` 5.40x, `headers_block` 2.34x,
+  `hpack_decode_browser` 2.19x); **not met** on `huffman_decode` **1.81x**,
+  `data_16k` **1.67x** and `request_stream` **1.70x**.
+  `huffman_decode`'s string API still allocates/copies a 4 KB immutable result
+  per call (the caller-buffer `huffman_decode_into` path remains the alternative
+  reported in earlier rounds; no new into capture was taken this round).
+  `data_16k` is checksum/harness-bound: the anhttp2 checksum reads 16 KB via
+  32-byte AVX2 loads in ~157 ns (~105 GB/s) and hidi's simpler xor loop takes
+  ~262 ns; 2x hidi would need <131 ns, beyond the u8x32 load-width primitive
+  available in AnLang (no 64-byte vectors; workload/checksum unchanged).
+  `request_stream` is below 2x hidi although hidi is a reduced-scope lower
+  bound (frame parse + HPACK decode only, without connection/HTTP validation).
+
+
+
 ## Results (round 7, full-feature branch, 3 x 15 alternating rounds, median ns/op)
 
 Branch `feat/full-http2` after the memory-leak fix, full-feature layer and
@@ -104,30 +171,47 @@ against hidi, host contended): anhttp2 14738.3 ns vs hidi 33666.1 ns
 
 ## Full-flow benchmark (not HttpArena)
 
-`make bench-flow` (`tests/bench/bench_flow.c` + `run_flow_bench.py`) runs
-identical in-memory request/response, 1 KiB body, small-window flow control,
-32 KiB stream, push-promise and RST-close sequences through the anhttp2 C ABI
-driver and nghttp2 client/server sessions, alternating 9 rounds pinned to core
-0 (`ITERS=2000`). Shared-host load was high during this capture:
+Final round-8 capture (`ITERS=2000`, 45 alternating rounds, `taskset -c 0`,
+host load average ~7.5; raw samples in `results/flow_r45_i2000.json` /
+`.csv`). Identical in-memory request/response, 1 KiB body, small-window flow
+control, 32 KiB stream, push-promise and RST-close sequences through the
+anhttp2 C ABI driver and nghttp2 client/server sessions:
 
-| workload | anhttp2 ns/op | nghttp2 ns/op | nghttp2/anhttp2 | ops |
-| --- | ---: | ---: | ---: | ---: |
-| flow_request_response | 2455.2 | 2549.2 | 1.04x | 2000 |
-| flow_request_response_1k | 1237.9 | 1334.9 | 1.08x | 1000 |
-| flow_small_window | 6911.6 | 9037.3 | 1.31x | 2000 |
-| flow_large_stream | 18531.6 | 2244.3 | 0.12x | 250 |
-| flow_push_promise | 3382.7 | 3601.3 | 1.06x | 2000 |
-| flow_close_rst | 678.2 | 228.9 | 0.34x | 2000 |
+| workload | anhttp2 median / min ns/op | nghttp2 median / min ns/op | nghttp2/anhttp2 |
+| --- | ---: | ---: | ---: |
+| flow_request_response | 682.8 / 645.2 | 1024.2 / 976.1 | 1.50x |
+| flow_request_response_1k | 844.7 / 810.0 | 1305.6 / 1255.5 | 1.55x |
+| flow_small_window | 3057.3 / 2883.4 | 4440.1 / 4238.8 | 1.45x |
+| flow_large_stream | 4795.7 / 4569.2 | 2146.5 / 2085.1 | 0.45x |
+| flow_push_promise | 1353.5 / 1292.2 | 2027.7 / 1930.1 | 1.50x |
+| flow_close_rst | 430.7 / 413.4 | 224.6 / 208.9 | 0.52x |
 
-Interpretation: no-body/small-window/push flows are at parity or modestly
-faster in this harness; the 32 KiB stream flow is slower because the C ABI
-copies DATA into the driver queue while nghttp2 uses a zero-copy data provider,
-and RST-close is slower due to control-frame allocation/copy; these gaps are
-reported rather than hidden. A quieter same-branch run measured 967/1052 ns
-(no body), 1266/1346 ns (1 KiB), 3846/4584 ns (small window), 6646/2303 ns
-(32 KiB), 1890/2077 ns (push), 672/220 ns (RST) for anhttp2/nghttp2; the host
-load changed the absolute scale, not the relative ordering of large-stream/RST
-gaps.
+Interpretation and hard limits (no harness or workload was changed):
+
+- The driver fast path now serializes control frames, HEADERS, PUSH_PROMISE
+  and unblocked DATA directly into the outgoing queue (only flow-blocked DATA
+  remainders keep an owned copy), small stream tables scan linearly and the
+  HPACK encoder uses direct static-table lookups. Compared with the initial
+  full-feature capture (`flow_close_rst` 903.9 ns, `flow_large_stream`
+  9307.8 ns, `flow_request_response` 1897.1 ns) this is ~2.3x / ~2.1x / ~3.0x
+  faster on the same harness, and no-body / 1 KiB / small-window / push flows
+  are 1.45x-1.55x faster than nghttp2 sessions.
+- `flow_large_stream` remains **0.45x**: the documented C ABI copies inputs and
+  outputs on every call, so one 32 KiB op performs three mandatory 32 KiB copies
+  (`submit_data` caller bytes -> owned output queue, `poll` queue -> caller buffer,
+  `feed` caller buffer -> retained connection input) against nghttp2's one
+  provider-callback copy into its send buffer (`mem_send` returns a pointer and
+  `mem_recv` consumes it without copying). With the measured 32 KiB memmove
+  floor (~0.23-0.35 us per copy on this host) and 2x frame parsing, the 3:1
+  copy ratio bounds the achievable ratio far below 1x for this copy-semantics
+  ABI; zero-copy borrow APIs for DATA would be required and would change the
+  measured protocol (not done).
+- `flow_close_rst` remains **0.52x** (430.7 vs 224.6 ns): there are no large
+  copies, but each op still pays AnLang handle/vector/event overhead plus one
+  HPACK encode/decode and HTTP validation; the result is honest and below the
+  1.3x/2x target. Prior round-7 capture (same harness, heavier host load):
+  nghttp2/anhttp2 1.04x / 1.08x / 1.31x / 0.12x / 1.06x / 0.34x for the six
+  workloads above.
 
 ## RSS and leak results (round 7)
 
@@ -716,3 +800,32 @@ Encoder/decoder scratch reuse and direct copy_from_string removed per-call
 allocations; HPACK decode embeds its decoded body in the result handle.
 Borrowed views (`*_view`) and `anhttp2_event` batch reads avoid header/payload
 copies and per-field accessor calls when used by callers.
+
+Round 8 final update (45 alternating rounds, shared host load average ~7.5;
+raw samples/Ir in `results/capi_r45.json` / `.csv`):
+
+| workload | C ABI ns/op (median / min) | C ABI Ir/op | direct anhttp2 ns/op | C ABI/direct |
+| --- | ---: | ---: | ---: | ---: |
+| hpack_decode_browser_full | 4649.6 / 3289.3 | 36136 | 2206.7 | 2.11x |
+| hpack_decode_browser_reuse | 4529.6 / 3104.7 | 33070 | 2206.7 | 2.05x |
+| hpack_decode_100_full | 26824.4 / 20070.7 | 198733 | 14678.9 | 1.83x |
+| hpack_decode_100_reuse | 25217.5 / 19112.1 | 195553 | 14678.9 | 1.72x |
+| hpack_encode_browser | 657.3 / 460.9 | 25510 | 263.6 | 2.49x |
+| hpack_encode_100 | 14498.6 / 10831.1 | 176496 | 10030.5 | 1.45x |
+| frame_parse_small | 65.9 / 46.9 | 710 | 5.8 | 11.35x |
+| frame_build_small | 64.6 / 47.8 | 850 | - | - |
+| data_16k_parse | 635.7 / 301.9 | 5323 | - | - |
+| data_16k_parse_copy | 1606.5 / 472.0 | 22611 | - | - |
+
+C ABI overhead reductions this round: raw-pointer carrier get/set replaces
+bytes load/store helpers (frame parse accessors), reserved vector appends and
+inlined record loads reduce header build, and direct static-table lookups cut
+HPACK encode work (C ABI `hpack_encode_browser` 765.2 -> 657.3 ns while the
+direct encoder improved as well). `frame_parse_small` Ir/op is 710 (from 720)
+and remains dominated by the two runtime allocations (bytes data + header cell)
+and input copy per result handle: 65.9 ns / 11.35x direct in this loaded
+capture (previous loaded/lighter captures 63.4 ns / 11.96x and 47.1 ns / 7.74x,
+Ir/op 720). `data_16k_parse` still
+copies the 16 KB frame by the documented ownership contract; `parse_copy` adds
+the second copy through the payload accessor.
+

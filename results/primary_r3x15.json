@@ -1,0 +1,312 @@
+{
+  "rounds": 15,
+  "repeats": 3,
+  "samples_per_tool_message": 45,
+  "pinned_core": 0,
+  "messages": [
+    {
+      "name": "hpack_decode_browser",
+      "nghttp2_o3": {
+        "median_ns": 5205.3699,
+        "min_ns": 4578.768,
+        "max_ns": 9263.7756,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 5249.0809,
+        "min_ns": 4497.5827,
+        "max_ns": 10313.0185,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 4564.4808,
+        "min_ns": 3983.0639,
+        "max_ns": 6055.2395,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 2087.7524,
+        "min_ns": 1820.5796,
+        "max_ns": 3531.332,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 2228.0268,
+        "min_ns": 1997.6101,
+        "max_ns": 4308.8465,
+        "samples": 45
+      }
+    },
+    {
+      "name": "hpack_decode_100",
+      "nghttp2_o3": {
+        "median_ns": 31985.3235,
+        "min_ns": 27984.3168,
+        "max_ns": 63566.854,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 32002.5182,
+        "min_ns": 27354.311,
+        "max_ns": 53209.5726,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 35154.641,
+        "min_ns": 30036.7969,
+        "max_ns": 65686.1835,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 13179.5559,
+        "min_ns": 11509.7879,
+        "max_ns": 23593.5407,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 13714.8012,
+        "min_ns": 12131.2166,
+        "max_ns": 27635.5079,
+        "samples": 45
+      }
+    },
+    {
+      "name": "hpack_encode_browser",
+      "nghttp2_o3": {
+        "median_ns": 653.9539,
+        "min_ns": 569.7246,
+        "max_ns": 1247.011,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 641.2976,
+        "min_ns": 555.7048,
+        "max_ns": 1233.3486,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 624.6336,
+        "min_ns": 545.4888,
+        "max_ns": 725.4159,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 246.5094,
+        "min_ns": 209.5712,
+        "max_ns": 576.1266,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 256.1898,
+        "min_ns": 224.4417,
+        "max_ns": 356.374,
+        "samples": 45
+      }
+    },
+    {
+      "name": "hpack_encode_100",
+      "nghttp2_o3": {
+        "median_ns": 23830.9867,
+        "min_ns": 21671.571,
+        "max_ns": 47715.5134,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 24002.0464,
+        "min_ns": 20999.2311,
+        "max_ns": 42705.1369,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 25186.0554,
+        "min_ns": 22625.3429,
+        "max_ns": 28523.7557,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 9627.7734,
+        "min_ns": 8162.942,
+        "max_ns": 11476.8176,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 10133.2771,
+        "min_ns": 8884.0846,
+        "max_ns": 19387.5319,
+        "samples": 45
+      }
+    },
+    {
+      "name": "huffman_decode",
+      "nghttp2_o3": {
+        "median_ns": 22631.217,
+        "min_ns": 20094.9765,
+        "max_ns": 45618.9075,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 22644.039,
+        "min_ns": 19251.2535,
+        "max_ns": 25029.2005,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 17496.194,
+        "min_ns": 14898.2015,
+        "max_ns": 26204.7395,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 9659.74,
+        "min_ns": 8551.1195,
+        "max_ns": 11136.9455,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 10384.855,
+        "min_ns": 8962.753,
+        "max_ns": 19670.0165,
+        "samples": 45
+      }
+    },
+    {
+      "name": "frame_parse_small",
+      "nghttp2_o3": {
+        "median_ns": 13.10275,
+        "min_ns": 10.9435,
+        "max_ns": 19.25025,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 13.1825,
+        "min_ns": 11.25125,
+        "max_ns": 27.4195,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 29.66,
+        "min_ns": 25.24325,
+        "max_ns": 47.57075,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 5.491,
+        "min_ns": 4.6655,
+        "max_ns": 13.18375,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 5.4965,
+        "min_ns": 4.64525,
+        "max_ns": 12.061,
+        "samples": 45
+      }
+    },
+    {
+      "name": "data_16k",
+      "nghttp2_o3": {
+        "median_ns": 626.378,
+        "min_ns": 553.258,
+        "max_ns": 859.608,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 426.966,
+        "min_ns": 384.24,
+        "max_ns": 766.39,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 262.24,
+        "min_ns": 222.83,
+        "max_ns": 639.258,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 156.74,
+        "min_ns": 132.598,
+        "max_ns": 342.936,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 243.04,
+        "min_ns": 198.578,
+        "max_ns": 557.43,
+        "samples": 45
+      }
+    },
+    {
+      "name": "request_stream",
+      "nghttp2_o3": {
+        "median_ns": 1882.71175,
+        "min_ns": 1643.78775,
+        "max_ns": 4859.6585,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 1862.105,
+        "min_ns": 1698.46725,
+        "max_ns": 2204.78275,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 694.84175,
+        "min_ns": 594.4065,
+        "max_ns": 1430.81,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 407.93925,
+        "min_ns": 341.49525,
+        "max_ns": 809.99275,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 398.367,
+        "min_ns": 337.853,
+        "max_ns": 1205.75725,
+        "samples": 45
+      }
+    },
+    {
+      "name": "headers_block",
+      "nghttp2_o3": {
+        "median_ns": 41355.111666666664,
+        "min_ns": 35891.318333333336,
+        "max_ns": 82957.58833333333,
+        "samples": 45
+      },
+      "nghttp2_native": {
+        "median_ns": 41072.335,
+        "min_ns": 35046.653333333335,
+        "max_ns": 51149.155,
+        "samples": 45
+      },
+      "hidi": {
+        "median_ns": 37509.57833333333,
+        "min_ns": 31307.546666666665,
+        "max_ns": 76266.46333333333,
+        "samples": 45
+      },
+      "anhttp2_native": {
+        "median_ns": 16052.318333333333,
+        "min_ns": 14266.251666666667,
+        "max_ns": 21708.838333333333,
+        "samples": 45
+      },
+      "anhttp2_baseline": {
+        "median_ns": 16758.09,
+        "min_ns": 14345.45,
+        "max_ns": 31001.493333333332,
+        "samples": 45
+      }
+    }
+  ],
+  "peak_rss_kb": {
+    "nghttp2_o3": 1808,
+    "nghttp2_native": 1988,
+    "hidi": 3712,
+    "anhttp2_native": 10748,
+    "anhttp2_baseline": 10680
+  }
+}

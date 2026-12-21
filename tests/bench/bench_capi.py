@@ -99,6 +99,7 @@ def main():
     if not os.path.exists(BUNDLE):
         messages.write_bundle(BUNDLE)
     samples = {w[0]: [] for w in WORKLOADS}
+    load0 = open("/proc/loadavg").read().strip()
     for r in range(rounds):
         seq = WORKLOADS if (r % 2 == 0) else list(reversed(WORKLOADS))
         for name, idx, mode, toggle, iters, warmup, direct in seq:
@@ -115,6 +116,16 @@ def main():
             ir = run_ir(idx, mode, toggle)
             irs[name] = ir
     direct_ns = run_direct()
+    raw_path = os.environ.get("RAW_JSON", "")
+    if raw_path:
+        import json
+        with open(raw_path, "w") as f:
+            json.dump({"rounds": rounds,
+                       "pinned_core": 0 if shutil.which("taskset") else None,
+                       "loadavg_start": load0,
+                       "loadavg_end": open("/proc/loadavg").read().strip(),
+                       "samples_ns_per_op": samples, "ir_per_op": irs},
+                      f, indent=2)
     print(f"C ABI microbenchmark: {rounds} alternating rounds, "
           f"pinned_core={'0' if shutil.which('taskset') else None}, "
           f"bundle={os.path.relpath(BUNDLE, ROOT)}")

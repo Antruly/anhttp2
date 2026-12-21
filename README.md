@@ -151,7 +151,7 @@ connection `COMPRESSION_ERROR`, semantic errors are stream `PROTOCOL_ERROR`.
 
 ### C ABI (`include/anhttp2.h`, `src/capi.anl`)
 
-`make lib` builds `build/libanhttp2.so` exporting 144 `anhttp2_*` C symbols for
+`make lib` builds `build/libanhttp2.so` exporting 146 `anhttp2_*` C symbols for
 C/C++ consumers (for example a libuvcpp HTTP/2 layer): HPACK decoder/encoder
 handles with result accessors and table size updates, a per-header flags
 variant `hpack_enc_encode_flags` for never-indexed/sensitive and without-index
@@ -202,12 +202,13 @@ codes, the full symbol list and remaining libuvcpp integration gaps.
   partial poll retries, HPACK table-size sync and error/invalid-handle paths;
   emitted frames/blocks are also checked with the standalone frame/HPACK APIs.
   Run with `make capi-driver-test` (also part of `make capi-test`).
-- `tests/capi_feature_smoke.py` (ctypes, 522 checks) and
-  `tests/capi_c_feature_smoke.c` (C11, 15 checks): extended CONNECT, server
+- `tests/capi_feature_smoke.py` (ctypes, 688 checks) and
+  `tests/capi_c_feature_smoke.c` (C11, 18 checks): extended CONNECT, server
   push, padded DATA/HEADERS + flow-control accounting, 1xx/cookie/duplicates,
   graceful shutdown/drain, SETTINGS timeout, ALTSVC/ORIGIN/PRIORITY_UPDATE,
-  RFC 9218 parsing, stream user_data/close events, borrowed views and batch
-  event reads.
+  RFC 9218 parsing and urgency/incremental/fairness scheduling, opt-in
+  AUTO_RST_STREAM and cookie splitting, stream user_data/close events,
+  borrowed views and batch event reads.
 - `tests/capi_leak_test.c` (`make capi-leak-test`): 0 KB RSS growth after
   warmup for 0/1 KiB/16 KiB bodies and 100k 1-byte request cycles; RSS settles
   after `conn_free`.
@@ -226,30 +227,34 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 
 A separate C ABI microbenchmark (`make bench-capi`), a full-flow benchmark
 against nghttp2 sessions (`make bench-flow`), and leak/RSS results are recorded
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Round-7 (full-feature branch)
-measured 8/9 >=2.27x vs nghttp2 in a heavily loaded shared-host capture
-(`hpack_encode_browser` 2.15x; an earlier same-branch capture 2.31x-5.18x) and
-vs hidi 1.80x on string-returning `huffman_decode` (**2.28x** with
-`huffman_decode_into` caller-buffer mode, disclosed) and 1.59x on `data_16k`
-(checksum/harness-bound, not met); no workloads, iterations, message sets or
-checksum semantics were changed to hide gaps. The full-flow benchmark covers
-request/response, 1 KiB body, small-window flow control, 32 KiB stream, push
-promise and RST close; anhttp2 is at/near parity on no-body/small-window/push
-and slower on 32 KiB stream (driver DATA copy vs nghttp2 zero-copy provider)
-and RST close. Frame-parse C ABI overhead dropped from 100.8 ns / 14.90x
-direct to 68.9 ns / 11.95x in the loaded capture (47.1 ns / 7.74x on a lighter
-run; Ir/op 720). See `docs/BENCHMARKS.md` for full tables and RSS.
+in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), with raw JSON/CSV captures under
+`results/`. Round 8 (`3 x 15` alternating rounds, `taskset -c 0`, host load
+~7-9) measured **9/9 >= 2.34x** vs nghttp2 (2.34x-4.62x) on the nine
+workloads; vs hidi 6/9 >= 2x, with `huffman_decode` 1.81x, `data_16k` 1.67x
+(checksum/u8x32 harness bound) and `request_stream` 1.70x (hidi reduced-scope
+lower bound) not met; no workloads, iterations, message sets or checksum
+semantics were changed. The 45-round full-flow capture is 1.45x-1.55x faster
+than nghttp2 for request/response, 1 KiB, small-window and push flows, and
+slower on 32 KiB stream (0.45x; three mandatory C ABI copies vs one nghttp2
+provider copy) and RST close (0.52x; per-op AnLang/event overhead). Peak RSS
+is 10,748 KB (anhttp2 native; nghttp2 1,808-1,988 KB, hidi 3,712 KB).
+`make capi-leak-test` reports 0 KB RSS growth after warmup for 0/1 KiB/16 KiB
+bodies and 100k 1-byte requests. C ABI `frame_parse_small` is 65.9 ns / 11.35x
+direct (Ir/op 710, down from 720); `hpack_encode_browser` C ABI is 657.3 ns.
+h2spec 2.6.0 h2c harness: 146/146. See `docs/BENCHMARKS.md` for full tables.
 
 ## Status
 
 Pre-1.0. Receive and bidirectional driver, HTTP semantics, server push,
-padding, graceful shutdown, extension frames, RFC 9218 parsing, borrowed C ABI
-views/batch events and h2spec 146/146 are implemented and tested. Remaining
-limits: FIFO priority scheduling (no weighted RFC 9228/9218 scheduler), no
-function-pointer callback layer (explicit event contract instead), no automatic
-RST_STREAM on stream errors, and send-side HTTP validation remains deliberately
-basic. See [CHANGELOG.md](CHANGELOG.md) and
-[docs/COMPLIANCE.md](docs/COMPLIANCE.md).
+padding, graceful shutdown, extension frames, RFC 9218 parsing and simplified
+urgency/incremental scheduling of blocked outbound DATA, opt-in automatic
+RST_STREAM and cookie splitting, borrowed C ABI views/batch events and h2spec
+146/146 are implemented and tested. Remaining limits: no RFC 7540 dependency
+tree or weight scheduler and no automatic parsing/application of `priority`
+headers or PRIORITY_UPDATE payloads (the explicit priority APIs are used), no
+function-pointer callback layer (explicit event contract instead), and
+send-side HTTP validation remains deliberately basic. See [CHANGELOG.md](CHANGELOG.md)
+and [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
 ## License
 

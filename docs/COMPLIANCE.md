@@ -139,11 +139,20 @@ HTTP/2 feature updates and remaining limits:
   event `aux1=1`, do not count as final headers/trailers, and reject
   `END_STREAM`; the following final response is validated normally.
 - Duplicate regular headers and multiple `cookie` lines are accepted and
-  preserved individually in order (no automatic split/coalescing); duplicate
-  pseudo-headers and duplicate/invalid `content-length` remain rejected.
+  preserved individually in order by default (no automatic split/coalescing);
+  opt-in `ANHTTP2_OPT_SPLIT_COOKIE` splits send-side `cookie` values at `;`
+  boundaries (leading SP/HTAB trimmed, empty segments skipped) per RFC 9113
+  §8.2.3; duplicate pseudo-headers and duplicate/invalid `content-length`
+  remain rejected.
 - RFC 9218 `priority` header values and PRIORITY_UPDATE payloads are parsed by
-  `anhttp2_priority_parse` / exposed through PRIORITY_UPDATE events; the library
-  does not yet enforce urgency/incremental scheduling on outbound DATA (FIFO).
+  `anhttp2_priority_parse` / exposed through PRIORITY_UPDATE events. The
+  driver's blocked-DATA queue uses a simplified urgency scheduler:
+  `anhttp2_conn_set_stream_priority` sets urgency 0..7 (default 3) and
+  incremental 0/1 (default 0); lower urgency is serialized first,
+  non-incremental precedes incremental at equal urgency, and ties rotate by
+  last-served sequence (round-robin). RFC 7540 PRIORITY frames are still
+  parsed/emitted as metadata only: no dependency tree or weight scheduler is
+  implemented.
 - Send-side header submission checks syntax/order/list size, `:protocol` gating
   and padding, but does not re-run full request pseudo-header/content-length
   validation; receive-side validation remains authoritative.
@@ -204,14 +213,16 @@ Known differences from nghttp2's session layer and supported scope:
   validated, surfaced as typed events (raw payload in `event_data`, field
   metadata in aux1/aux2) and can be submitted; malformed ALTSVC/ORIGIN/
   PRIORITY_UPDATE payloads return connection errors. Unknown frames still
-  surface as UNKNOWN events. RFC 9218 Priority field parsing is provided as
-  `anhttp2_priority_parse`; outbound scheduling remains FIFO/per-stream ordered
-  (no weighted dependency scheduler).
+  surface as UNKNOWN events. RFC 9218 Priority field parsing and simplified
+  urgency/incremental scheduling are provided (`anhttp2_priority_parse`,
+  `anhttp2_conn_set_stream_priority`); there is no RFC 7540 weighted dependency
+  scheduler.
 - Stream user_data and opt-in STREAM_CLOSE events (`ANHTTP2_OPT_STREAM_CLOSE_
   EVENTS`) are exposed through the C ABI; there is no C callback function
   pointer API (explicit event pull + batched `anhttp2_event` reads + borrowed
-  views instead). No automatic RST_STREAM is emitted for received stream
-  errors.
+  views instead). Received stream errors emit `STREAM_ERROR` events and queue
+  RST_STREAM with the event's code when opt-in `ANHTTP2_AUTO_RST_STREAM` is set
+  (default auto mask 15 keeps manual RST_STREAM handling).
 - Content-length mismatch and HTTP semantic errors are reported as stream
   `PROTOCOL_ERROR` events, matching nghttp2's `NGHTTP2_ERR_HTTP_HEADER` mapping.
 
@@ -244,10 +255,11 @@ block `0081ff00` must fail with `hp_err_huffman`).
   boundary plus byte-by-byte feeding (744 split feeds).
 - `tests/fuzz_test.py`: 301 random connection streams split-equivalence, 1500
   random HPACK blocks, 600 Huffman round-trips, 800 random Huffman inputs.
-- `tests/capi_feature_smoke.py` / `tests/capi_c_feature_smoke.c`: 522 + 15 checks
+- `tests/capi_feature_smoke.py` / `tests/capi_c_feature_smoke.c`: 688 + 18 checks
   for extended CONNECT, push, padding/flow control, 1xx/cookies/duplicates,
-  GOAWAY drain, SETTINGS timeout, extension frames, RFC 9218 parsing, stream
-  close/user_data, borrowed views and batch event reads.
+  GOAWAY drain, SETTINGS timeout, extension frames, RFC 9218 parsing and
+  urgency/incremental/fairness scheduling, AUTO_RST_STREAM, opt-in cookie
+  splitting, stream close/user_data, borrowed views and batch event reads.
 - `make capi-leak-test`: 0 KB RSS growth after warmup for 0/1 KiB/16 KiB bodies
   and 100k 1-byte request cycles (previous repro: linear ~312 B/request headers
   only and ~20 KiB/request for 16 KiB bodies; 100k requests 3.6→41.5 MiB).
