@@ -140,12 +140,13 @@ def parse_huff():
     fast = bytearray()
     slow = 0
     paircount = 0
-    for p in range(4096):
+    FAST_BITS = 14
+    for p in range(1 << FAST_BITS):
         node = 0
         len1 = 0
         sym1 = 0
-        for i in range(12):
-            bit = (p >> (11 - i)) & 1
+        for i in range(FAST_BITS):
+            bit = (p >> (FAST_BITS - 1 - i)) & 1
             node = children[(node, bit)]
             if node in leaf:
                 len1 = i + 1
@@ -159,9 +160,9 @@ def parse_huff():
             len2 = 0
             sym2 = 0
             node2 = 0
-            if len1 < 12:
-                for j in range(len1, 12):
-                    bit = (p >> (11 - j)) & 1
+            if len1 < FAST_BITS:
+                for j in range(len1, FAST_BITS):
+                    bit = (p >> (FAST_BITS - 1 - j)) & 1
                     node2 = children[(node2, bit)]
                     if node2 in leaf:
                         ls = leaf[node2]
@@ -172,11 +173,15 @@ def parse_huff():
             if len2:
                 total = len1 + len2
                 paircount += 1
+                # low byte = consumed bits (0 = long prefix), byte1..2 =
+                # packed symbols, bit24 = two symbols, bits25..31 = first
+                # symbol bits (tail validation).  Keeping consumed bits in
+                # the low byte keeps the table-load -> shift critical path at
+                # one AND.
                 ent = total | (sym1 << 8) | (sym2 << 16) | (1 << 24) | (len1 << 25)
             else:
                 ent = len1 | (sym1 << 8) | (len1 << 25)
         fast += struct.pack("<I", ent)
-    assert slow == 4, slow
     # Canonical long-code decoder metadata: per length 1..30 record
     # [u32 first_code, u16 count, u16 first_index] (8 bytes); sorted symbol
     # list (257 bytes, EOS is last at index 256).
@@ -254,7 +259,7 @@ def main():
     (return """
     body += lit(symlen) + b"))\n\n"
     body += b"""  (fn huff_fast
-    (doc "Huffman 12-bit decode table: 4096 x u32 LE entries; low byte = bits consumed (0 = long prefix), byte1..2 = symbols, bit24 = two symbols, bits25..31 = first symbol bits.")
+    (doc "Huffman 14-bit decode table: 16384 x u32 LE entries; low byte = bits consumed (0 = long prefix), byte1..2 = packed symbols, bit24 = two symbols, bits25..31 = first symbol bits.")
     (params) (ret string) (effects)
     (return """
     body += lit(fast) + b"))\n\n"

@@ -271,7 +271,8 @@
     (effects alloc)
     (let fast (call huff_fast))
     (let start (bytes.len hb))
-    (let maxout (add (mul len (const u64 2)) (const u64 16)))
+    ;; Maximum expansion is 8/5 symbols per encoded byte; 13/8 leaves slack.
+    (let maxout (add (shr (mul len (const u64 13)) (const u64 3)) (const u64 16)))
     (let need (add start maxout))
     (let cap0 (bytes.capacity hb))
     (if (lt cap0 need)
@@ -300,7 +301,7 @@
     (let oidx start)
     (while (and ok (or (lt pos end) (gt nbits (const u64 0))))
       (do
-        (if (and (ge pos end) (lt nbits (const u64 12)))
+        (if (and (ge pos end) (lt nbits (const u64 14)))
           (do
             (let tdone (const bool false))
             (while (and ok (not tdone))
@@ -308,7 +309,7 @@
                 (if (eq nbits (const u64 0))
                   (do (set tdone (const bool true)))
                   (do
-                    (let idxt (shr acc (const u64 52)))
+                    (let idxt (shr acc (const u64 50)))
                     (let entt (cast wrap u64 (str.load_u32_le_unchecked fast (shl idxt (const u64 2)))))
                     (let bitst (band entt (const u64 255)))
                     (let firstt (shr entt (const u64 25)))
@@ -328,18 +329,17 @@
                         (set tdone (const bool true))))))))
             (break))
           (do
-            (if (and (le (add pos (const u64 8)) end) (le nbits (const u64 56)))
+            ;; At the top of the outer loop nbits < 14. Load six bytes
+            ;; (48 bits) as a big-endian word and place them directly below
+            ;; the valid bits, avoiding the per-refill mask/partial-byte work.
+            (if (le (add pos (const u64 8)) end)
               (do
                 (let vw (cast wrap u64 (str.load_u64_le_unchecked s pos)))
                 (let ww (call bswap64 vw))
-                (let freeb (sub (const u64 64) nbits))
-                (let k (shr freeb (const u64 3)))
-                (let low (band freeb (const u64 7)))
-                (let x1 (shr ww nbits))
-                (let x2 (shr x1 low))
-                (set acc (bor acc (shl x2 low)))
-                (set nbits (add nbits (shl k (const u64 3))))
-                (set pos (add pos k)))
+                (let x (shr ww (const u64 16)))
+                (set acc (bor acc (shl x (sub (const u64 16) nbits))))
+                (set nbits (add nbits (const u64 48)))
+                (set pos (add pos (const u64 6))))
               (do
                 (while (and (lt nbits (const u64 57)) (lt pos end))
                   (do
@@ -348,22 +348,22 @@
                     (set acc (bor acc (shl rb rsh)))
                     (set nbits (add nbits (const u64 8)))
                     (set pos (add pos (const u64 1)))))))
-            (while (and ok (ge nbits (const u64 12)))
+            (while (and ok (ge nbits (const u64 14)))
               (do
-                (let idx0 (shr acc (const u64 52)))
+                (let idx0 (shr acc (const u64 50)))
                 (let ent0 (cast wrap u64 (str.load_u32_le_unchecked fast (shl idx0 (const u64 2)))))
                 (let bits0 (band ent0 (const u64 255)))
                 (if (ne bits0 (const u64 0))
                   (do
-                    (let sym0 (band (shr ent0 (const u64 8)) (const u64 255)))
+                    (let sy0 (band (shr ent0 (const u64 8)) (const u64 255)))
                     (set acc (shl acc bits0))
                     (set nbits (sub nbits bits0))
-                    (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sym0)))
+                    (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy0)))
                     (set oidx (add oidx (const u64 1)))
                     (if (ne (band ent0 (const u64 16777216)) (const u64 0))
                       (do
-                        (let sym20 (band (shr ent0 (const u64 16)) (const u64 255)))
-                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sym20)))
+                        (let sy1 (band (shr ent0 (const u64 16)) (const u64 255)))
+                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy1)))
                         (set oidx (add oidx (const u64 1))))
                       (do)))
                   (do
@@ -397,7 +397,7 @@
     (params (s string) (off u64) (len u64))
     (ret buf_result)
     (effects alloc)
-    (let hb (bytes.new (add (mul len (const u64 2)) (const u64 16))))
+    (let hb (bytes.new (add (shr (mul len (const u64 13)) (const u64 3)) (const u64 16))))
     (let ok (call huffman_decode_append hb s off len))
     (let outlen (bytes.len hb))
     (let out (bytes.slice_to_string hb (const u64 0) outlen))
