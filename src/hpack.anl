@@ -2223,8 +2223,7 @@
         (let vl (str.slice_unchecked body voff (add voff vlen)))
         (let hnm (call hp_str_hash nm))
         (let hvl (call hp_str_hash vl))
-        (let sres (call static_find_both nm vl hnm hvl))
-        (let sidx (band sres (const u64 4294967295)))
+        (let sidx (call static_exact_lookup nm vl hnm hvl))
         (if (ne sidx (const u64 0))
           (do (set opos (call hp_enc_int_append_at ob opos sidx (const u64 7) (const u32 128))))
           (do
@@ -2233,7 +2232,7 @@
             (if (ne didx (const u64 0))
               (do (set opos (call hp_enc_int_append_at ob opos didx (const u64 7) (const u32 128))))
               (do
-                (let sname (shr sres (const u64 32)))
+                (let sname (call static_name_lookup nm hnm))
                 (let dname (shr dres (const u64 32)))
                 (let name_idx (if (ne sname (const u64 0)) sname dname))
                 (let limit (call dyn_limit h))
@@ -2300,9 +2299,9 @@
                    (const u64 0)))
         (if (ne (band flg (const u64 3)) (const u64 0))
           (do
-            (let sres (call static_find_both nm vl hnm hvl))
+            (let sres (call static_name_lookup nm hnm))
             (let dres (call dyn_lookup_both h nm vl hnm))
-            (let sname (shr sres (const u64 32)))
+            (let sname sres)
             (let dname (shr dres (const u64 32)))
             (let name_idx (if (ne sname (const u64 0)) sname dname))
             (let mask (if (ne (band flg (const u64 1)) (const u64 0))
@@ -2314,8 +2313,7 @@
               (do))
             (set opos (call hp_enc_string_append_at h ob opos vl)))
           (do
-            (let sres2 (call static_find_both nm vl hnm hvl))
-            (let sidx (band sres2 (const u64 4294967295)))
+            (let sidx (call static_exact_lookup nm vl hnm hvl))
             (if (ne sidx (const u64 0))
               (do (set opos (call hp_enc_int_append_at ob opos sidx (const u64 7) (const u32 128))))
               (do
@@ -2324,7 +2322,7 @@
                 (if (ne didx (const u64 0))
                   (do (set opos (call hp_enc_int_append_at ob opos didx (const u64 7) (const u32 128))))
                   (do
-                    (let sname2 (shr sres2 (const u64 32)))
+                    (let sname2 (call static_name_lookup nm hnm))
                     (let dname2 (shr dres2 (const u64 32)))
                     (let name_idx2 (if (ne sname2 (const u64 0)) sname2 dname2))
                     (let limit (call dyn_limit h))

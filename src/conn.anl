@@ -31,7 +31,9 @@
           hp_err_list_size hp_status_error))
   (import "frame.anl"
     (only frame_parse_role
+          frame_write_header
           frame_write_data frame_write_headers frame_write_continuation
+          frame_write_zeros
           frame_write_rst frame_write_settings frame_write_ping frame_write_goaway
           frame_write_window_update frame_write_priority frame_write_push_promise
           frame_write_unknown))
@@ -135,6 +137,7 @@
     (return (call handle_from lo hi)))
 
   (fn cset_handle
+    (inline)
     (params (h i64) (i u64) (v i64))
     (ret unit)
     (effects alloc)
@@ -546,6 +549,26 @@
     (call cset h (const u64 110) (const u32 0))
     (return (const unit)))
 
+  (fn sh_rebuild
+    (doc "Rebuild the stream hash table from all current stream slots.")
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let sh (call cget_handle h (const u64 42)))
+    (let sz (vec.len_u32 sh))
+    (let fl (vec.fill_u32 sh (const u64 0) (const u32 0) sz))
+    (drop fl)
+    (call cset h (const u64 110) (const u32 0))
+    (let sv (call cget_handle h (const u64 24)))
+    (let n (call div_stride (vec.len_u32 sv) (const u64 12)))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let sid (cast wrap u64 (vec.get_u32_unchecked sv (mul i (const u64 12)))))
+        (call sh_insert h sid i)
+        (set i (add i (const u64 1)))))
+    (return (const unit)))
+
   (fn sh_ensure
     (doc "Grow or compact the stream hash table before inserting a new stream.")
     (params (h i64))
@@ -686,6 +709,26 @@
         (let csl (cast wrap u64 (call cget h (const u64 48))))
         (return (sub csl (const u64 1))))
       (do))
+    (let sv0 (call cget_handle h (const u64 24)))
+    (let cnt0 (call div_stride (vec.len_u32 sv0) (const u64 12)))
+    (if (le cnt0 (const u64 8))
+      (do
+        (let li (const u64 0))
+        (let lfound (const u64 18446744073709551615))
+        (while (and (eq lfound (const u64 18446744073709551615)) (lt li cnt0))
+          (do
+            (let lid (cast wrap u64 (vec.get_u32_unchecked sv0 (mul li (const u64 12)))))
+            (if (eq lid id)
+              (do (set lfound li))
+              (do))
+            (set li (add li (const u64 1)))))
+        (if (ne lfound (const u64 18446744073709551615))
+          (do
+            (call cset h (const u64 47) (cast wrap u32 id))
+            (call cset h (const u64 48) (cast wrap u32 (add lfound (const u64 1)))))
+          (do))
+        (return lfound))
+      (do))
     (let slot (call sh_lookup_slot h id))
     (if (ne slot (const u64 18446744073709551615))
       (do
@@ -695,6 +738,7 @@
     (return slot))
 
   (fn st_get
+    (inline)
     (params (h i64) (slot u64) (field u64))
     (ret u32)
     (effects alloc)
@@ -702,6 +746,7 @@
     (return (vec.get_u32_unchecked sv (add (mul slot (const u64 12)) field))))
 
   (fn st_set
+    (inline)
     (params (h i64) (slot u64) (field u64) (v u32))
     (ret unit)
     (effects alloc)
@@ -711,6 +756,7 @@
     (return (const unit)))
 
   (fn st_set64
+    (inline)
     (params (h i64) (slot u64) (field u64) (v u64))
     (ret unit)
     (effects alloc)
@@ -719,6 +765,7 @@
     (return (const unit)))
 
   (fn st_get64
+    (inline)
     (params (h i64) (slot u64) (field u64))
     (ret u64)
     (effects alloc)
@@ -763,9 +810,12 @@
     (params (h i64) (id u64) (state u64) (recv_win u64) (send_win i64))
     (ret u64)
     (effects alloc)
-    (call sh_ensure h)
+    (let n_add (call st_count h))
+    (if (ge n_add (const u64 8))
+      (do (call sh_ensure h))
+      (do))
     (let sv (call cget_handle h (const u64 24)))
-    (let slot (call st_count h))
+    (let slot n_add)
     (let oldlen (vec.len_u32 sv))
     (call cvec_ensure sv (add oldlen (const u64 12)))
     (let a0 (vec.append_u32_4_unchecked sv (cast wrap u32 id) (cast wrap u32 state)
@@ -777,7 +827,13 @@
     (if (call conn_is_peer_parity role id)
       (do (call cset h (const u64 44) (cast wrap u32 (add (cast wrap u64 (call cget h (const u64 44))) (const u64 1)))))
       (do (call cset h (const u64 45) (cast wrap u32 (add (cast wrap u64 (call cget h (const u64 45))) (const u64 1))))))
-    (call sh_insert h id slot)
+    (let newn (add n_add (const u64 1)))
+    (if (gt newn (const u64 8))
+      (do
+        (if (le n_add (const u64 8))
+          (do (call sh_rebuild h))
+          (do (call sh_insert h id slot))))
+      (do))
     (call cset h (const u64 47) (cast wrap u32 id))
     (call cset h (const u64 48) (cast wrap u32 (add slot (const u64 1))))
     (return slot))
@@ -794,7 +850,9 @@
     (if (call conn_is_peer_parity role id)
       (do (call cset h (const u64 44) (cast wrap u32 (sub (cast wrap u64 (call cget h (const u64 44))) (const u64 1)))))
       (do (call cset h (const u64 45) (cast wrap u32 (sub (cast wrap u64 (call cget h (const u64 45))) (const u64 1))))))
-    (call sh_remove h id)
+    (if (gt n (const u64 8))
+      (do (call sh_remove h id))
+      (do))
     (call cset h (const u64 47) (const u32 0))
     (let last (sub n (const u64 1)))
     (if (lt slot last)
@@ -803,7 +861,9 @@
                   (mul last (const u64 12)) (const u64 12)))
         (drop ok)
         (let moved (cast wrap u64 (vec.get_u32_unchecked sv (mul slot (const u64 12)))))
-        (call sh_update_slot h moved slot))
+        (if (gt n (const u64 8))
+          (do (call sh_update_slot h moved slot))
+          (do)))
       (do))
     (let sl (vec.set_len_u32 sv (mul last (const u64 12))))
     (drop sl)
@@ -2511,9 +2571,9 @@
     (call drv_set_handle h (const u64 62) pv1)
     (return pv1))
 
-  (fn drv_pend_append_extra
+  (fn drv_pend_append_extra_at
     (params (h i64) (stream u64) (kind u64) (flags u64)
-            (hb i64) (len u64) (ext3 u64) (promised u64))
+            (hb i64) (len u64) (off u64) (ext3 u64) (promised u64))
     (ret bool)
     (effects alloc)
     (let pv (call drv_pend_vec h))
@@ -2531,8 +2591,16 @@
       (do (return (const bool false))) (do))
     (call vec_set64 pv (add old (const u64 4)) (cast wrap u64 hb))
     (call vec_set64 pv (add old (const u64 6)) len)
-    (call vec_set64 pv (add old (const u64 8)) (const u64 0))
+    (call vec_set64 pv (add old (const u64 8)) off)
     (return (const bool true)))
+
+  (fn drv_pend_append_extra
+    (params (h i64) (stream u64) (kind u64) (flags u64)
+            (hb i64) (len u64) (ext3 u64) (promised u64))
+    (ret bool)
+    (effects alloc)
+    (return (call drv_pend_append_extra_at h stream kind flags hb len
+              (const u64 0) ext3 promised)))
 
   (fn drv_pend_append
     (params (h i64) (stream u64) (kind u64) (flags u64)
@@ -2541,6 +2609,28 @@
     (effects alloc)
     (return (call drv_pend_append_extra h stream kind flags hb len
               (const u64 0) (const u64 0))))
+
+  (fn drv_pend_stream_active
+    (doc "True when an active pending entry exists for stream.")
+    (params (h i64) (sid u64))
+    (ret bool)
+    (effects alloc)
+    (let pv (call drv_handle h (const u64 62)))
+    (if (le pv (const i64 0)) (do (return (const bool false))) (do))
+    (let n (call div_stride (vec.len_u32 pv) (const u64 12)))
+    (let i (const u64 0))
+    (let found (const bool false))
+    (while (and (not found) (lt i n))
+      (do
+        (let base (mul i (const u64 12)))
+        (let fl (vec.get_u32_unchecked pv (add base (const u64 2))))
+        (if (ne (band fl (const u32 2)) (const u32 0))
+          (do
+            (let es (cast wrap u64 (vec.get_u32_unchecked pv base)))
+            (if (eq es sid) (do (set found (const bool true))) (do)))
+          (do))
+        (set i (add i (const u64 1)))))
+    (return found))
 
   (fn drv_pend_deactivate
     (params (pv i64) (base u64))
@@ -2728,6 +2818,32 @@
       (do))
     (call drv_pend_deactivate pv base)
     (return (const unit)))
+
+  (fn drv_write_data_raw
+    (doc "Append one DATA frame from a raw pointer source to bytes b; returns 0 or an HTTP/2 error code.")
+    (params (b i64) (stream u64) (end_stream bool) (padded bool) (pad_len u64)
+            (data (rawptr u8)) (len u64) (max_frame_size u64))
+    (ret u64)
+    (effects alloc)
+    (safety unsafe)
+    (if (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
+      (do (return (call err_protocol))) (do))
+    (if padded
+      (do (if (gt pad_len (const u64 255)) (do (return (call err_protocol))) (do)))
+      (do))
+    (let extra (if padded (add (const u64 1) pad_len) (const u64 0)))
+    (let n (add len extra))
+    (if (gt n max_frame_size) (do (return (call err_frame_size))) (do))
+    (let flags (if end_stream (call flag_end_stream) (const u64 0)))
+    (if padded (do (set flags (bor flags (call flag_padded)))) (do))
+    (let ok (call frame_write_header b n (call ft_data) flags stream))
+    (if padded (do (set ok (and ok (bytes.append_u8 b (cast wrap u32 pad_len))))) (do))
+    (if (and ok (gt len (const u64 0)))
+      (do (set ok (bytes.append_raw b data len)))
+      (do))
+    (if padded (do (set ok (and ok (call frame_write_zeros b pad_len)))) (do))
+    (if ok (do (return (const u64 0))) (do))
+    (return (call err_internal)))
 
   (fn drv_flush_data
     (params (h i64) (pv i64) (base u64) (stream u64) (fl u64) (pmax u64))
@@ -3268,6 +3384,51 @@
           (do (return (call drv_err (call err_protocol)))) (do)))
       (do))
     (let blen_e (str.len block))
+    (let flg_e (const u64 2))
+    (if end_stream (do (set flg_e (bor flg_e (const u64 1)))) (do))
+    (if padded (do (set flg_e (bor flg_e (const u64 4)))) (do))
+    (if (not (call drv_pend_stream_active h sid_e))
+      (do
+        (let oq_e (call drv_ensure_outq h))
+        (if (le oq_e (const i64 0)) (do (return (const i64 -2))) (do))
+        (let pmax_e (cast wrap u64 (call cget h (const u64 3))))
+        (let extra_e (if padded (add pad_len (const u64 1)) (const u64 0)))
+        (let ok_e (const bool true))
+        (if (and padded (ge extra_e pmax_e))
+          (do (set ok_e (const bool false))) (do))
+        (if ok_e
+          (do
+            (let pos_e (const u64 0))
+            (let first_e (const bool true))
+            (let done_e (const bool false))
+            (while (and (not done_e) (le pos_e blen_e))
+              (do
+                (let rem_e (sub blen_e pos_e))
+                (let limit_e (if first_e
+                               (if padded (sub pmax_e extra_e) pmax_e)
+                               pmax_e))
+                (let chunk_e (if (gt rem_e limit_e) limit_e rem_e))
+                (let eh_e (le rem_e limit_e))
+                (let frag_e (str.slice_unchecked block pos_e (add pos_e chunk_e)))
+                (let wrc_e (const u64 0))
+                (if first_e
+                  (do
+                    (set wrc_e (call frame_write_headers oq_e sid_e end_stream eh_e
+                                 padded pad_len
+                                 (const bool false) (const bool false)
+                                 (const u64 0) (const u64 0) frag_e pmax_e)))
+                  (do
+                    (set wrc_e (call frame_write_continuation oq_e sid_e eh_e frag_e pmax_e))))
+                (if (ne wrc_e (const u64 0)) (do (set ok_e (const bool false))) (do))
+                (if eh_e (do (set done_e (const bool true))) (do))
+                (set pos_e (add pos_e chunk_e))
+                (set first_e (const bool false)))))
+          (do))
+        (if ok_e
+          (do (call conn_headers_sent h sid_e end_stream))
+          (do))
+        (return (cast wrap i64 sid_e)))
+      (do))
     (let hb_e (bytes.new (if (gt blen_e (const u64 0)) blen_e (const u64 1))))
     (if (le hb_e (const i64 0)) (do (return (const i64 -2))) (do))
     (if (gt blen_e (const u64 0))
@@ -3277,9 +3438,6 @@
           (do (bytes.free hb_e) (return (const i64 -2)))
           (do)))
       (do))
-    (let flg_e (const u64 2))
-    (if end_stream (do (set flg_e (bor flg_e (const u64 1)))) (do))
-    (if padded (do (set flg_e (bor flg_e (const u64 4)))) (do))
     (let okq_e (call drv_pend_append_extra h sid_e (const u64 1) flg_e hb_e blen_e
                   pad_len (const u64 0)))
     (if (not okq_e)
@@ -3333,6 +3491,35 @@
     (ret i64)
     (effects alloc)
     (let blen_e (str.len block))
+    (if (not (call drv_pend_stream_active h parent))
+      (do
+        (let oq_p (call drv_ensure_outq h))
+        (if (le oq_p (const i64 0)) (do (return (const i64 -2))) (do))
+        (let pmax_p (cast wrap u64 (call cget h (const u64 3))))
+        (if (le pmax_p (const u64 4)) (do (return (const i64 0))) (do))
+        (let pos_p (const u64 0))
+        (let first_p (const bool true))
+        (let done_p (const bool false))
+        (while (and (not done_p) (le pos_p blen_e))
+          (do
+            (let rem_p (sub blen_e pos_p))
+            (let limit_p (if first_p (sub pmax_p (const u64 4)) pmax_p))
+            (let chunk_p (if (gt rem_p limit_p) limit_p rem_p))
+            (let eh_p (le rem_p limit_p))
+            (let frag_p (str.slice_unchecked block pos_p (add pos_p chunk_p)))
+            (if first_p
+              (do
+                (let wrc_p (call frame_write_push_promise oq_p parent eh_p
+                              (const bool false) (const u64 0) promised frag_p pmax_p))
+                (if (ne wrc_p (const u64 0)) (do (set done_p (const bool true))) (do)))
+              (do
+                (let wrc_p2 (call frame_write_continuation oq_p parent eh_p frag_p pmax_p))
+                (if (ne wrc_p2 (const u64 0)) (do (set done_p (const bool true))) (do))))
+            (if eh_p (do (set done_p (const bool true))) (do))
+            (set pos_p (add pos_p chunk_p))
+            (set first_p (const bool false))))
+        (return (const i64 0)))
+      (do))
     (let hb_e (bytes.new (if (gt blen_e (const u64 0)) blen_e (const u64 1))))
     (if (le hb_e (const i64 0)) (do (return (const i64 -2))) (do))
     (if (gt blen_e (const u64 0))
@@ -3379,10 +3566,241 @@
     (let flg_d (const u64 2))
     (if end_stream (do (set flg_d (bor flg_d (const u64 1)))) (do))
     (if padded (do (set flg_d (bor flg_d (const u64 4)))) (do))
-    (let okq_d (call drv_pend_append_extra h stream_id (const u64 0) flg_d
-                  hb len pad_len (const u64 0)))
-    (if (not okq_d) (do (return (const i64 -2))) (do))
-    (call conn_driver_flush h)
+    (if (call drv_pend_stream_active h stream_id)
+      (do
+        (let okq_d (call drv_pend_append_extra h stream_id (const u64 0) flg_d
+                      hb len pad_len (const u64 0)))
+        (if (not okq_d) (do (return (const i64 -2))) (do))
+        (call conn_driver_flush h)
+        (return (cast wrap i64 len)))
+      (do))
+    (let oq_d (call drv_ensure_outq h))
+    (if (le oq_d (const i64 0))
+      (do (return (const i64 -2))) (do))
+    (let pmax_d (cast wrap u64 (call cget h (const u64 3))))
+    (let overhead_d (if padded (add pad_len (const u64 1)) (const u64 0)))
+    (if (and padded (ge overhead_d pmax_d))
+      (do (bytes.free hb) (return (cast wrap i64 len))) (do))
+    (if (eq len (const u64 0))
+      (do
+        (if end_stream
+          (do
+            (let can_z (const bool true))
+            (if padded
+              (do
+                (let cw_z (call conn_peer_window h (const u64 0)))
+                (let sw_z (call conn_peer_window h stream_id))
+                (if (or (lt cw_z (cast wrap i64 overhead_d))
+                        (lt sw_z (cast wrap i64 overhead_d)))
+                  (do (set can_z (const bool false))) (do)))
+              (do))
+            (if can_z
+              (do
+                (let zrc (call frame_write_data oq_d stream_id (const bool true)
+                             padded pad_len "" pmax_d))
+                (if (eq zrc (const u64 0))
+                  (do
+                    (if padded
+                      (do
+                        (let cok_z (call conn_consume_send_window h stream_id overhead_d))
+                        (drop cok_z))
+                      (do))
+                    (let le_z (call conn_local_end_stream h stream_id))
+                    (drop le_z))
+                  (do)))
+              (do)))
+          (do))
+        (bytes.free hb)
+        (return (cast wrap i64 len)))
+      (do))
+    (let rem_d len)
+    (let off_d (const u64 0))
+    (let running (const bool true))
+    (while (and running (gt rem_d (const u64 0)))
+      (do
+        (let cw_d (call conn_peer_window h (const u64 0)))
+        (let sw_d (call conn_peer_window h stream_id))
+        (if (or (le cw_d (const i64 0)) (le sw_d (const i64 0)))
+          (do (set running (const bool false)))
+          (do
+            (let lim_a (cast wrap u64 (if (lt cw_d sw_d) cw_d sw_d)))
+            (let lim_f (if (lt lim_a pmax_d) lim_a pmax_d))
+            (if (le lim_f overhead_d)
+              (do (set running (const bool false)))
+              (do
+                (let allow_data (sub lim_f overhead_d))
+                (let allow_d (if (lt rem_d allow_data) rem_d allow_data))
+                (if (eq allow_d (const u64 0))
+                  (do (set running (const bool false)))
+                  (do
+                    (let last_d (eq allow_d rem_d))
+                    (let esf_d (and last_d end_stream))
+                    (let chunk_d (bytes.as_string hb off_d allow_d))
+                    (let d_rc (call frame_write_data oq_d stream_id esf_d
+                                 padded pad_len chunk_d pmax_d))
+                    (if (ne d_rc (const u64 0))
+                      (do (set running (const bool false)))
+                      (do
+                        (let consumed_fc (add allow_d overhead_d))
+                        (let cok_d (call conn_consume_send_window h stream_id consumed_fc))
+                        (drop cok_d)
+                        (set off_d (add off_d allow_d))
+                        (set rem_d (sub rem_d allow_d))
+                        (if last_d
+                          (do
+                            (if end_stream
+                              (do
+                                (let le_d (call conn_local_end_stream h stream_id))
+                                (drop le_d))
+                              (do))
+                            (set running (const bool false)))
+                          (do))))))))))))
+    (if (gt rem_d (const u64 0))
+      (do
+        (let okq2 (call drv_pend_append_extra_at h stream_id (const u64 0) flg_d
+                     hb len off_d pad_len (const u64 0)))
+        (if (not okq2) (do (return (const i64 -2))) (do))
+        (call conn_driver_flush h)
+        (return (cast wrap i64 len)))
+      (do))
+    (bytes.free hb)
+    (return (cast wrap i64 len)))
+
+  (fn conn_driver_submit_data_raw_ex
+    (doc "Queue DATA payload directly from a caller pointer with optional padding; copies only blocked remainders.")
+    (params (h i64) (stream_id u64) (data (rawptr u8)) (len u64)
+            (end_stream bool) (padded bool) (pad_len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (if (or (eq stream_id (const u64 0))
+            (gt stream_id (call max_window_size)))
+      (do (return (const i64 -1))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (const i64 -1))) (do))
+    (if (gt len (const u64 281474976710656))
+      (do (return (const i64 -1))) (do))
+    (if padded
+      (do
+        (if (gt pad_len (const u64 255))
+          (do (return (call drv_err (call err_protocol)))) (do)))
+      (do))
+    (let slot_d (call st_find h stream_id))
+    (if (eq slot_d (const u64 18446744073709551615))
+      (do (return (call drv_err (call err_stream_closed)))) (do))
+    (let stv_d (cast wrap u64 (call st_get h slot_d (const u64 1))))
+    (if (not (or (eq stv_d (call st_open))
+                 (eq stv_d (call st_half_closed_remote))))
+      (do (return (call drv_err (call err_stream_closed)))) (do))
+    (if (call drv_pend_has_end h stream_id)
+      (do (return (call drv_err (call err_stream_closed)))) (do))
+    (let flg_d (const u64 2))
+    (if end_stream (do (set flg_d (bor flg_d (const u64 1)))) (do))
+    (if padded (do (set flg_d (bor flg_d (const u64 4)))) (do))
+    (if (call drv_pend_stream_active h stream_id)
+      (do
+        (let nbq (bytes.new_from_raw data len))
+        (if (le nbq (const i64 0)) (do (return (const i64 -2))) (do))
+        (let okq_d (call drv_pend_append_extra h stream_id (const u64 0) flg_d
+                      nbq len pad_len (const u64 0)))
+        (if (not okq_d)
+          (do (bytes.free nbq) (return (const i64 -2))) (do))
+        (call conn_driver_flush h)
+        (return (cast wrap i64 len)))
+      (do))
+    (let oq_d (call drv_ensure_outq h))
+    (if (le oq_d (const i64 0))
+      (do (return (const i64 -2))) (do))
+    (let pmax_d (cast wrap u64 (call cget h (const u64 3))))
+    (let overhead_d (if padded (add pad_len (const u64 1)) (const u64 0)))
+    (if (and padded (ge overhead_d pmax_d))
+      (do (return (cast wrap i64 len))) (do))
+    (if (eq len (const u64 0))
+      (do
+        (if end_stream
+          (do
+            (let can_z (const bool true))
+            (if padded
+              (do
+                (let cw_z (call conn_peer_window h (const u64 0)))
+                (let sw_z (call conn_peer_window h stream_id))
+                (if (or (lt cw_z (cast wrap i64 overhead_d))
+                        (lt sw_z (cast wrap i64 overhead_d)))
+                  (do (set can_z (const bool false))) (do)))
+              (do))
+            (if can_z
+              (do
+                (let pnul (ptr.from_u64 u8 (const u64 0)))
+                (let zrc (call drv_write_data_raw oq_d stream_id (const bool true)
+                             padded pad_len pnul (const u64 0) pmax_d))
+                (if (eq zrc (const u64 0))
+                  (do
+                    (if padded
+                      (do
+                        (let cok_z (call conn_consume_send_window h stream_id overhead_d))
+                        (drop cok_z))
+                      (do))
+                    (let le_z (call conn_local_end_stream h stream_id))
+                    (drop le_z))
+                  (do)))
+              (do)))
+          (do))
+        (return (cast wrap i64 len)))
+      (do))
+    (let rem_d len)
+    (let off_d (const u64 0))
+    (let running (const bool true))
+    (while (and running (gt rem_d (const u64 0)))
+      (do
+        (let cw_d (call conn_peer_window h (const u64 0)))
+        (let sw_d (call conn_peer_window h stream_id))
+        (if (or (le cw_d (const i64 0)) (le sw_d (const i64 0)))
+          (do (set running (const bool false)))
+          (do
+            (let lim_a (cast wrap u64 (if (lt cw_d sw_d) cw_d sw_d)))
+            (let lim_f (if (lt lim_a pmax_d) lim_a pmax_d))
+            (if (le lim_f overhead_d)
+              (do (set running (const bool false)))
+              (do
+                (let allow_data (sub lim_f overhead_d))
+                (let allow_d (if (lt rem_d allow_data) rem_d allow_data))
+                (if (eq allow_d (const u64 0))
+                  (do (set running (const bool false)))
+                  (do
+                    (let last_d (eq allow_d rem_d))
+                    (let esf_d (and last_d end_stream))
+                    (let pcur (ptr.from_u64 u8 (add (ptr.to_u64 data) off_d)))
+                    (let d_rc (call drv_write_data_raw oq_d stream_id esf_d
+                                 padded pad_len pcur allow_d pmax_d))
+                    (if (ne d_rc (const u64 0))
+                      (do (set running (const bool false)))
+                      (do
+                        (let consumed_fc (add allow_d overhead_d))
+                        (let cok_d (call conn_consume_send_window h stream_id consumed_fc))
+                        (drop cok_d)
+                        (set off_d (add off_d allow_d))
+                        (set rem_d (sub rem_d allow_d))
+                        (if last_d
+                          (do
+                            (if end_stream
+                              (do
+                                (let le_d (call conn_local_end_stream h stream_id))
+                                (drop le_d))
+                              (do))
+                            (set running (const bool false)))
+                          (do))))))))))))
+    (if (gt rem_d (const u64 0))
+      (do
+        (let pleft (ptr.from_u64 u8 (add (ptr.to_u64 data) off_d)))
+        (let nbr (bytes.new_from_raw pleft rem_d))
+        (if (le nbr (const i64 0)) (do (return (const i64 -2))) (do))
+        (let okq2 (call drv_pend_append_extra_at h stream_id (const u64 0) flg_d
+                     nbr rem_d (const u64 0) pad_len (const u64 0)))
+        (if (not okq2)
+          (do (bytes.free nbr) (return (const i64 -2))) (do))
+        (call conn_driver_flush h)
+        (return (cast wrap i64 len)))
+      (do))
     (return (cast wrap i64 len)))
 
   (fn conn_driver_submit_data_owned
@@ -3402,13 +3820,10 @@
     (let slot_r (call st_find h stream_id))
     (if (eq slot_r (const u64 18446744073709551615))
       (do (return (call drv_err (call err_stream_closed)))) (do))
-    (let b_r (bytes.new (const u64 13)))
-    (if (le b_r (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_r (call frame_write_rst b_r stream_id code))
-    (if (ne rc_r (const u64 0))
-      (do (bytes.free b_r) (return (call drv_err rc_r))) (do))
-    (let qr_r (call drv_queue_control_owned h b_r (bytes.len b_r)))
-    (if (ne qr_r (const i64 0)) (do (return qr_r)) (do))
+    (let oq_r (call drv_ensure_outq h))
+    (if (le oq_r (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_r (call frame_write_rst oq_r stream_id code))
+    (if (ne rc_r (const u64 0)) (do (return (call drv_err rc_r))) (do))
     (call drv_pend_purge_stream h stream_id)
     (call stream_close_id h stream_id)
     (call conn_driver_flush h)
@@ -3419,13 +3834,10 @@
     (ret i64)
     (effects alloc)
     (let pmax_g (cast wrap u64 (call cget h (const u64 3))))
-    (let b_g (bytes.new (add (str.len debug) (const u64 17))))
-    (if (le b_g (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_g (call frame_write_goaway b_g last_stream code debug pmax_g))
-    (if (ne rc_g (const u64 0))
-      (do (bytes.free b_g) (return (call drv_err rc_g))) (do))
-    (let qr_g (call drv_queue_control_owned h b_g (bytes.len b_g)))
-    (if (ne qr_g (const i64 0)) (do (return qr_g)) (do))
+    (let oq_g (call drv_ensure_outq h))
+    (if (le oq_g (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_g (call frame_write_goaway oq_g last_stream code debug pmax_g))
+    (if (ne rc_g (const u64 0)) (do (return (call drv_err rc_g))) (do))
     (call conn_driver_set_goaway_sent h)
     (call conn_driver_flush h)
     (return (const i64 0)))
@@ -3434,13 +3846,10 @@
     (params (h i64) (opaque u64) (ack bool))
     (ret i64)
     (effects alloc)
-    (let b_p (bytes.new (const u64 17)))
-    (if (le b_p (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_p (call frame_write_ping b_p ack opaque))
-    (if (ne rc_p (const u64 0))
-      (do (bytes.free b_p) (return (call drv_err rc_p))) (do))
-    (let qr_p (call drv_queue_control_owned h b_p (bytes.len b_p)))
-    (if (ne qr_p (const i64 0)) (do (return qr_p)) (do))
+    (let oq_p (call drv_ensure_outq h))
+    (if (le oq_p (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_p (call frame_write_ping oq_p ack opaque))
+    (if (ne rc_p (const u64 0)) (do (return (call drv_err rc_p))) (do))
     (call conn_driver_flush h)
     (return (const i64 0)))
 
@@ -3449,13 +3858,10 @@
             (dependency u64) (weight u64))
     (ret i64)
     (effects alloc)
-    (let b_pr (bytes.new (const u64 14)))
-    (if (le b_pr (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_pr (call frame_write_priority b_pr stream_id exclusive dependency weight))
-    (if (ne rc_pr (const u64 0))
-      (do (bytes.free b_pr) (return (call drv_err rc_pr))) (do))
-    (let qr_pr (call drv_queue_control_owned h b_pr (bytes.len b_pr)))
-    (if (ne qr_pr (const i64 0)) (do (return qr_pr)) (do))
+    (let oq_pr (call drv_ensure_outq h))
+    (if (le oq_pr (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_pr (call frame_write_priority oq_pr stream_id exclusive dependency weight))
+    (if (ne rc_pr (const u64 0)) (do (return (call drv_err rc_pr))) (do))
     (call conn_driver_flush h)
     (return (const i64 0)))
 
@@ -3463,15 +3869,15 @@
     (params (h i64) (stream_id u64) (inc u64))
     (ret i64)
     (effects alloc)
-    (let b_w (bytes.new (const u64 13)))
-    (if (le b_w (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_w (call frame_write_window_update b_w stream_id inc))
-    (if (ne rc_w (const u64 0))
-      (do (bytes.free b_w) (return (call drv_err rc_w))) (do))
+    (if (or (gt stream_id (call max_window_size))
+            (or (eq inc (const u64 0)) (gt inc (call max_window_size))))
+      (do (return (call drv_err (call err_protocol)))) (do))
+    (let oq_w (call drv_ensure_outq h))
+    (if (le oq_w (const i64 0)) (do (return (const i64 -2))) (do))
     (if (not (call conn_window_update_local h stream_id inc))
-      (do (bytes.free b_w) (return (const i64 -1))) (do))
-    (let qr_w (call drv_queue_control_owned h b_w (bytes.len b_w)))
-    (if (ne qr_w (const i64 0)) (do (return qr_w)) (do))
+      (do (return (const i64 -1))) (do))
+    (let rc_w (call frame_write_window_update oq_w stream_id inc))
+    (if (ne rc_w (const u64 0)) (do (return (call drv_err rc_w))) (do))
     (call conn_driver_flush h)
     (return (const i64 0)))
 
@@ -3616,17 +4022,14 @@
     (let maxbytes_s (mul per_s (const u64 6)))
     (if (eq maxbytes_s (const u64 0))
       (do (return (call drv_err (call err_frame_size)))) (do))
-    (let outb_s (bytes.new (add plen_s (const u64 64))))
-    (if (le outb_s (const i64 0)) (do (return (const i64 -2))) (do))
+    (let oq_s (call drv_ensure_outq h))
+    (if (le oq_s (const i64 0)) (do (return (const i64 -2))) (do))
     (let nframes_s (const u64 0))
     (if (eq plen_s (const u64 0))
       (do
-        (let rc_es (call frame_write_settings outb_s (const bool false) "" pmax_s prole_s))
+        (let rc_es (call frame_write_settings oq_s (const bool false) "" pmax_s prole_s))
         (if (ne rc_es (const u64 0))
-          (do
-            (bytes.free outb_s)
-            (return (call drv_err rc_es)))
-          (do))
+          (do (return (call drv_err rc_es))) (do))
         (set nframes_s (const u64 1)))
       (do
         (let pos_s (const u64 0))
@@ -3635,17 +4038,12 @@
             (let rem_s (sub plen_s pos_s))
             (let clen_s (if (gt rem_s maxbytes_s) maxbytes_s rem_s))
             (let chunk_s (str.slice_unchecked params pos_s (add pos_s clen_s)))
-            (let rc_cs (call frame_write_settings outb_s (const bool false) chunk_s pmax_s prole_s))
+            (let rc_cs (call frame_write_settings oq_s (const bool false) chunk_s pmax_s prole_s))
             (if (ne rc_cs (const u64 0))
-              (do
-                (bytes.free outb_s)
-                (return (call drv_err rc_cs)))
-              (do))
+              (do (return (call drv_err rc_cs))) (do))
             (set nframes_s (add nframes_s (const u64 1)))
             (set pos_s (add pos_s clen_s))))
       ))
-    (let qr_s (call drv_queue_control_owned h outb_s (bytes.len outb_s)))
-    (if (ne qr_s (const i64 0)) (do (return qr_s)) (do))
     (let sent_s0 (call vec_get64 h (const u64 84)))
     (call vec_set64 h (const u64 84) (add sent_s0 nframes_s))
     (call vec_set64 h (const u64 96) (call vec_get64 h (const u64 94)))
@@ -3698,13 +4096,10 @@
     (effects alloc)
     (let pmax_ak (cast wrap u64 (call cget h (const u64 3))))
     (let prole_ak (call drv_peer_role h))
-    (let b_ak (bytes.new (const u64 9)))
-    (if (le b_ak (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_ak (call frame_write_settings b_ak (const bool true) "" pmax_ak prole_ak))
-    (if (ne rc_ak (const u64 0))
-      (do (bytes.free b_ak) (return (call drv_err rc_ak))) (do))
-    (let qr_ak (call drv_queue_control_owned h b_ak (bytes.len b_ak)))
-    (if (ne qr_ak (const i64 0)) (do (return qr_ak)) (do))
+    (let oq_ak (call drv_ensure_outq h))
+    (if (le oq_ak (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_ak (call frame_write_settings oq_ak (const bool true) "" pmax_ak prole_ak))
+    (if (ne rc_ak (const u64 0)) (do (return (call drv_err rc_ak))) (do))
     (call conn_driver_flush h)
     (return (const i64 0)))
 
@@ -3714,15 +4109,11 @@
     (effects alloc)
     (let pmax_aa (cast wrap u64 (call cget h (const u64 3))))
     (let prole_aa (call drv_peer_role h))
-    (let b_aa (bytes.new (const u64 9)))
-    (if (gt b_aa (const i64 0))
+    (let oq_aa (call drv_ensure_outq h))
+    (if (gt oq_aa (const i64 0))
       (do
-        (let rc_aa (call frame_write_settings b_aa (const bool true) "" pmax_aa prole_aa))
-        (if (eq rc_aa (const u64 0))
-          (do
-            (let qr_aa (call drv_queue_control_owned h b_aa (bytes.len b_aa)))
-            (drop qr_aa))
-          (do (bytes.free b_aa))))
+        (let rc_aa (call frame_write_settings oq_aa (const bool true) "" pmax_aa prole_aa))
+        (drop rc_aa))
       (do))
     (return (const unit)))
 
@@ -3730,15 +4121,11 @@
     (params (h i64) (opaque u64))
     (ret unit)
     (effects alloc)
-    (let b_pa (bytes.new (const u64 17)))
-    (if (gt b_pa (const i64 0))
+    (let oq_pa (call drv_ensure_outq h))
+    (if (gt oq_pa (const i64 0))
       (do
-        (let rc_pa (call frame_write_ping b_pa (const bool true) opaque))
-        (if (eq rc_pa (const u64 0))
-          (do
-            (let qr_pa (call drv_queue_control_owned h b_pa (bytes.len b_pa)))
-            (drop qr_pa))
-          (do (bytes.free b_pa))))
+        (let rc_pa (call frame_write_ping oq_pa (const bool true) opaque))
+        (drop rc_pa))
       (do))
     (return (const unit)))
 
@@ -3758,18 +4145,14 @@
     (let inc_w (sub target_w cur_u))
     (if (eq inc_w (const u64 0)) (do (return (const unit))) (do))
     (if (gt inc_w (call max_window_size)) (do (return (const unit))) (do))
-    (let b_wu (bytes.new (const u64 13)))
-    (if (gt b_wu (const i64 0))
+    (let oq_wu (call drv_ensure_outq h))
+    (if (gt oq_wu (const i64 0))
       (do
-        (let rc_wu (call frame_write_window_update b_wu sid inc_w))
-        (if (eq rc_wu (const u64 0))
+        (if (call conn_window_update_local h sid inc_w)
           (do
-            (if (call conn_window_update_local h sid inc_w)
-              (do
-                (let qr_wu (call drv_queue_control_owned h b_wu (bytes.len b_wu)))
-                (drop qr_wu))
-              (do (bytes.free b_wu))))
-          (do (bytes.free b_wu))))
+            (let rc_wu (call frame_write_window_update oq_wu sid inc_w))
+            (drop rc_wu))
+          (do)))
       (do))
     (return (const unit)))
 
@@ -3796,16 +4179,13 @@
       (do (return (const unit))) (do))
     (let last_g (cast wrap u64 (call cget h (const u64 13))))
     (let pmax_g (cast wrap u64 (call cget h (const u64 3))))
-    (let b_ag (bytes.new (const u64 17)))
-    (if (gt b_ag (const i64 0))
+    (let oq_ag (call drv_ensure_outq h))
+    (if (gt oq_ag (const i64 0))
       (do
-        (let rc_ag (call frame_write_goaway b_ag last_g code "" pmax_g))
+        (let rc_ag (call frame_write_goaway oq_ag last_g code "" pmax_g))
         (if (eq rc_ag (const u64 0))
-          (do
-            (let qr_ag (call drv_queue_control_owned h b_ag (bytes.len b_ag)))
-            (drop qr_ag)
-            (call conn_driver_set_goaway_sent h))
-          (do (bytes.free b_ag))))
+          (do (call conn_driver_set_goaway_sent h))
+          (do)))
       (do))
     (return (const unit)))
 
@@ -3815,14 +4195,11 @@
     (ret i64)
     (effects alloc)
     (let pmax_x (cast wrap u64 (call cget h (const u64 3))))
-    (let b_x (bytes.new (add (str.len payload) (const u64 17))))
-    (if (le b_x (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_x (call frame_write_unknown b_x ftype (const u64 0) stream
+    (let oq_x (call drv_ensure_outq h))
+    (if (le oq_x (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_x (call frame_write_unknown oq_x ftype (const u64 0) stream
                  payload pmax_x))
-    (if (ne rc_x (const u64 0))
-      (do (bytes.free b_x) (return (call drv_err rc_x))) (do))
-    (let qr_x (call drv_queue_control_owned h b_x (bytes.len b_x)))
-    (if (ne qr_x (const i64 0)) (do (return qr_x)) (do))
+    (if (ne rc_x (const u64 0)) (do (return (call drv_err rc_x))) (do))
     (call conn_driver_flush h)
     (return (const i64 0)))
 
@@ -3835,14 +4212,11 @@
     (if (ne (band df_n (const u64 256)) (const u64 0))
       (do (return (const i64 0))) (do))
     (let pmax_n (cast wrap u64 (call cget h (const u64 3))))
-    (let b_n (bytes.new (const u64 17)))
-    (if (le b_n (const i64 0)) (do (return (const i64 -2))) (do))
-    (let rc_n (call frame_write_goaway b_n (const u64 2147483647)
+    (let oq_n (call drv_ensure_outq h))
+    (if (le oq_n (const i64 0)) (do (return (const i64 -2))) (do))
+    (let rc_n (call frame_write_goaway oq_n (const u64 2147483647)
                  (const u64 0) "" pmax_n))
-    (if (ne rc_n (const u64 0))
-      (do (bytes.free b_n) (return (call drv_err rc_n))) (do))
-    (let qr_n (call drv_queue_control_owned h b_n (bytes.len b_n)))
-    (if (ne qr_n (const i64 0)) (do (return qr_n)) (do))
+    (if (ne rc_n (const u64 0)) (do (return (call drv_err rc_n))) (do))
     (call conn_driver_set_goaway_sent h)
     (call vec_set64 h (const u64 66) (bor df_n (const u64 256)))
     (call conn_driver_flush h)
@@ -3913,17 +4287,14 @@
     (call vec_set64 h (const u64 66) (bor df_to (const u64 512)))
     (let last_to (cast wrap u64 (call cget h (const u64 13))))
     (let pmax_to (cast wrap u64 (call cget h (const u64 3))))
-    (let b_to (bytes.new (const u64 17)))
-    (if (gt b_to (const i64 0))
+    (let oq_to (call drv_ensure_outq h))
+    (if (gt oq_to (const i64 0))
       (do
-        (let rc_to (call frame_write_goaway b_to last_to
+        (let rc_to (call frame_write_goaway oq_to last_to
                       (call err_settings_timeout) "" pmax_to))
         (if (eq rc_to (const u64 0))
-          (do
-            (let qr_to (call drv_queue_control_owned h b_to (bytes.len b_to)))
-            (drop qr_to)
-            (call conn_driver_set_goaway_sent h))
-          (do (bytes.free b_to))))
+          (do (call conn_driver_set_goaway_sent h))
+          (do)))
       (do))
     (call conn_driver_set_last_error h (call drv_err (call err_settings_timeout)))
     (call conn_driver_flush h)
@@ -3939,12 +4310,10 @@
     (let df_p (call vec_get64 h (const u64 66)))
     (if (ne (band df_p (const u64 2)) (const u64 0))
       (do (return (const i64 0))) (do))
-    (let b_pf (bytes.new (const u64 24)))
-    (if (le b_pf (const i64 0)) (do (return (const i64 -2))) (do))
-    (if (not (bytes.append_str b_pf (call conn_preface)))
-      (do (bytes.free b_pf) (return (const i64 -2))) (do))
-    (let qr_pf (call drv_queue_control_owned h b_pf (bytes.len b_pf)))
-    (if (ne qr_pf (const i64 0)) (do (return qr_pf)) (do))
+    (let oq_pf (call drv_ensure_outq h))
+    (if (le oq_pf (const i64 0)) (do (return (const i64 -2))) (do))
+    (if (not (bytes.append_str oq_pf (call conn_preface)))
+      (do (return (const i64 -2))) (do))
     (call vec_set64 h (const u64 66) (bor df_p (const u64 2)))
     (call conn_driver_flush h)
     (return (const i64 0)))

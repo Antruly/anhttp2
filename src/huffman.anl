@@ -474,7 +474,9 @@
     (let hb (bytes.new (add (shr (mul len (const u64 13)) (const u64 3)) (const u64 16))))
     (let ok (call huffman_decode_append hb s off len))
     (let outlen (bytes.len hb))
-    (let out (bytes.slice_to_string hb (const u64 0) outlen))
+    (let tr (bytes.truncate hb outlen))
+    (drop tr)
+    (let out (bytes.take_string hb))
     (bytes.free hb)
     (return (make buf_result
               (field ok ok)

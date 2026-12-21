@@ -48,26 +48,6 @@
         (if (ge vlim (const u64 32))
           (do (set vend (add delta (sub vlim (const u64 32)))))
           (do (set vend (const u64 0))))))
-    ;; Head/tail bytes outside the aligned 32-byte region (32 bytes total when
-    ;; the region is shifted by delta > 0) are folded per byte-lane mod 8.
-    (let hasreg (and (gt delta (const u64 0)) (ge vlim (const u64 32))))
-    (if hasreg
-      (do
-        (let p (const u64 0))
-        (while (lt p delta)
-          (do
-            (let bp (cast wrap u64 (str.byte_at_unchecked s (add off p))))
-            (set acc (bxor acc (shl bp (shl (band p (const u64 7)) (const u64 3)))))
-            (set p (add p (const u64 1)))))
-        (let q (const u64 0))
-        (let tailn (sub (const u64 32) delta))
-        (while (lt q tailn)
-          (do
-            (let idx (add vend q))
-            (let bq (cast wrap u64 (str.byte_at_unchecked s (add off idx))))
-            (set acc (bxor acc (shl bq (shl (band idx (const u64 7)) (const u64 3)))))
-            (set q (add q (const u64 1))))))
-      (do))
     (let vacc0 (simd.splat_u8_32 (const u32 0)))
     (let vacc1 (simd.splat_u8_32 (const u32 0)))
     (let vacc2 (simd.splat_u8_32 (const u32 0)))
@@ -76,6 +56,23 @@
     (let vacc5 (simd.splat_u8_32 (const u32 0)))
     (let vacc6 (simd.splat_u8_32 (const u32 0)))
     (let vacc7 (simd.splat_u8_32 (const u32 0)))
+    (let hasreg (and (gt delta (const u64 0)) (ge vlim (const u64 32))))
+    ;; Head/tail bytes outside the aligned 32-byte region (32 bytes total when
+    ;; the region is shifted by delta > 0) are folded per byte-lane mod 8 with
+    ;; masked 32-byte loads; the head lanes are rotated by -delta mod 16 so the
+    ;; main fold's delta rotation puts every byte in its offset-mod-8 lane.
+    (if hasreg
+      (do
+        (let idxv (simd.load_str32_unchecked "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}" (const u64 0)))
+        (let dm (simd.lt idxv (simd.splat_u8_32 (cast wrap u32 delta))))
+        (let vh (simd.and (simd.load_str32_unchecked s off) dm))
+        (let vt (simd.and (simd.load_str32_unchecked s (add off (sub vlim (const u64 32))))
+                          (simd.not dm)))
+        (let hrot (simd.and (simd.add_u8 idxv (cast wrap u32 delta))
+                            (simd.splat_u8_32 (const u32 15))))
+        (let vhs (simd.shuffle_u8 (simd.or vh vt) hrot))
+        (set vacc0 (simd.xor vacc0 vhs)))
+      (do))
     (set i delta)
     (while (le (add i (const u64 512)) vend)
       (do

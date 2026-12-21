@@ -59,6 +59,7 @@
           conn_driver_advance_out conn_driver_check_headers_target
           conn_driver_enqueue_headers conn_driver_enqueue_headers_ex
           conn_driver_submit_data_owned conn_driver_submit_data_owned_ex
+          conn_driver_submit_data_raw_ex
           conn_begin_push_stream conn_driver_enqueue_push_promise
           conn_driver_submit_extension_payload
           conn_driver_submit_rst conn_driver_submit_goaway
@@ -115,7 +116,12 @@
     (if (le id (const i64 0))
       (do (return (const u64 0)))
       (do))
-    (return (bytes.load_u64_le id off (const u64 0))))
+    (let addr (unsafe (bytes.data_addr id)))
+    (if (eq addr (const u64 0))
+      (do (return (const u64 0)))
+      (do))
+    (let p (unsafe (ptr.from_u64 u64 (add addr off))))
+    (return (unsafe (ptr.load p))))
 
   (fn carrier_set
     (params (id i64) (off u64) (v u64))
@@ -848,6 +854,7 @@
     (return nh))
 
   (fn raw_load_u64_at
+    (inline)
     (params (base (rawptr u8)) (off u64))
     (ret u64)
     (effects)
@@ -857,6 +864,7 @@
     (return (ptr.load p)))
 
   (fn raw_load_u32_at
+    (inline)
     (params (base (rawptr u8)) (off u64))
     (ret u32)
     (effects)
@@ -866,6 +874,7 @@
     (return (ptr.load p)))
 
   (fn raw_load_u8_at
+    (inline)
     (params (base (rawptr u8)) (off u64))
     (ret u32)
     (effects)
@@ -875,6 +884,7 @@
     (return (cast wrap u32 (ptr.load p))))
 
   (fn raw_store_u64_at
+    (inline)
     (params (base (rawptr-mut u8)) (off u64) (v u64))
     (ret unit)
     (effects)
@@ -933,6 +943,10 @@
     (let i (const u64 0))
     (let total (const u64 0))
     (let rsize (call hpack_header_record_size))
+    (let rsv_s (vec.reserve_u32 spans (mul count (const u64 4))))
+    (let rsv_f (vec.reserve_u32 flags count))
+    (if (not (and rsv_s rsv_f))
+      (do (return (call rc_no_memory))) (do))
     (while (and ok (lt i count))
       (do
         (let rec (mul i rsize))
@@ -975,12 +989,11 @@
                 (let apv (bytes.append_raw hb vp vlen))
                 (if (not apv) (do (set ok (const bool false))) (do)))
               (do))
-            (let p1 (vec.push_u32 spans (cast wrap u32 noff)))
-            (let p2 (vec.push_u32 spans (cast wrap u32 nlen)))
-            (let p3 (vec.push_u32 spans (cast wrap u32 voff)))
-            (let p4 (vec.push_u32 spans (cast wrap u32 vlen)))
-            (let p5 (vec.push_u32 flags (cast wrap u32 flg)))
-            (if (not (and (and p1 p2) (and (and p3 p4) p5)))
+            (let p1 (vec.append_u32_4_unchecked spans (cast wrap u32 noff)
+                      (cast wrap u32 nlen) (cast wrap u32 voff)
+                      (cast wrap u32 vlen)))
+            (let p5 (vec.append_u32_unchecked flags (cast wrap u32 flg)))
+            (if (not (and p1 p5))
               (do (set ok (const bool false)))
               (do))
             (set total (add total (add nlen vlen))))
@@ -1157,8 +1170,9 @@
     (params (id i64) (off u64) (v u64))
     (ret unit)
     (effects alloc)
-    (let r (bytes.store_u64_le_unchecked id off v))
-    (drop r)
+    (let addr (unsafe (bytes.data_addr id)))
+    (let p (unsafe (ptr.from_u64 u64 (add addr off))))
+    (unsafe (ptr.store p v))
     (return (const unit)))
 
   (fn anhttp2_frame_parse
@@ -2835,6 +2849,7 @@
     (return rc))
 
   (fn hdr_tchar_ok
+    (inline)
     (params (c u32))
     (ret bool)
     (effects)
@@ -2855,6 +2870,7 @@
     (return (const bool false)))
 
   (fn hdr_name_bytes_ok
+    (inline)
     (params (addr u64) (len u64))
     (ret bool)
     (effects alloc)
@@ -2881,6 +2897,7 @@
     (return ok))
 
   (fn hdr_value_bytes_ok
+    (inline)
     (params (addr u64) (len u64))
     (ret bool)
     (effects alloc)
@@ -2910,6 +2927,11 @@
     (let bseen_regular (const bool false))
     (let bsize (call hpack_header_record_size))
     (let bok (const bool true))
+    (let bsz0 (vec.len_u32 spans))
+    (let bfl0 (vec.len_u32 flgs))
+    (let rsv_s (vec.reserve_u32 spans (add bsz0 (mul count (const u64 4)))))
+    (let rsv_f (vec.reserve_u32 flgs (add bfl0 count)))
+    (if (not (and rsv_s rsv_f)) (do (return (const i64 -1))) (do))
     (while (and bok (lt bi count))
       (do
         (let brec (mul bi bsize))
@@ -2962,12 +2984,11 @@
                 (let bapv (bytes.append_raw hb bvp bvlen))
                 (if (not bapv) (do (set bok (const bool false))) (do)))
               (do))
-            (let bp1 (vec.push_u32 spans (cast wrap u32 bnoff)))
-            (let bp2 (vec.push_u32 spans (cast wrap u32 bnlen)))
-            (let bp3 (vec.push_u32 spans (cast wrap u32 bvoff)))
-            (let bp4 (vec.push_u32 spans (cast wrap u32 bvlen)))
-            (let bp5 (vec.push_u32 flgs (cast wrap u32 bflags)))
-            (if (not (and (and bp1 bp2) (and (and bp3 bp4) bp5)))
+            (let bp1 (vec.append_u32_4_unchecked spans (cast wrap u32 bnoff)
+                        (cast wrap u32 bnlen) (cast wrap u32 bvoff)
+                        (cast wrap u32 bvlen)))
+            (let bp5 (vec.append_u32_unchecked flgs (cast wrap u32 bflags)))
+            (if (not (and bp1 bp5))
               (do (set bok (const bool false))) (do))
             (set btotal (add btotal bchunk)))
           (do))
@@ -3342,13 +3363,10 @@
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
     (if (gt len (call max_input_len))
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
-    (let dhb (bytes.new_from_raw data len))
-    (if (le dhb (const i64 0))
-      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
-    (let drc (call conn_driver_submit_data_owned ih stream_id dhb len end_stream))
+    (let drc (call conn_driver_submit_data_raw_ex ih stream_id data len
+                 end_stream (const bool false) (const u64 0)))
     (if (lt drc (const i64 0))
       (do
-        (bytes.free dhb)
         (call conn_driver_set_last_error ih drc)
         (return drc))
       (do))
@@ -3372,14 +3390,10 @@
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
     (if (and padded (gt pad_len (const u64 255)))
       (do (return (call conn_driver_rc conn (call rc_http2 (const u64 1))))) (do))
-    (let dhb (bytes.new_from_raw data len))
-    (if (le dhb (const i64 0))
-      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
-    (let drc (call conn_driver_submit_data_owned_ex ih stream_id dhb len
+    (let drc (call conn_driver_submit_data_raw_ex ih stream_id data len
                  end_stream padded pad_len))
     (if (lt drc (const i64 0))
       (do
-        (bytes.free dhb)
         (call conn_driver_set_last_error ih drc)
         (return drc))
       (do))
