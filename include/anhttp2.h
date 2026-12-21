@@ -318,10 +318,14 @@ int64_t anhttp2_error_name(int64_t code, uint8_t *out, size_t cap,
  * RST_STREAM/STREAM_ERROR close a stream, and remote END_STREAM transitions
  * HEADERS/DATA stream state; poll anhttp2_conn_stream_state() for the state.
  *
- * Outgoing frames are not queued by the library: use the frame builders and
- * anhttp2_conn_preface() to construct bytes, and use anhttp2_conn_begin_stream
- * / window_update_local to keep local bookkeeping in sync (see docs/C_API.md
- * for the send-side gaps).
+ * The connection handle supports both receive-side feeding and the
+ * send-side driver declared below: anhttp2_conn_start()/submit_* queue
+ * outgoing frames (HPACK-encoded HEADERS/CONTINUATION, flow-controlled DATA,
+ * SETTINGS/PING/WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY), automatic ACKs and
+ * WINDOW_UPDATE policy is controlled by anhttp2_conn_set_auto(), and
+ * anhttp2_conn_poll()/anhttp2_conn_outgoing_len() drain the byte queue.
+ * Existing receive-only callers remain compatible (automatic output is only
+ * queued, never written anywhere). See docs/C_API.md for the full contract.
  */
 typedef enum anhttp2_feed_status {
     ANHTTP2_FEED_OK = 0,
@@ -416,6 +420,101 @@ uint64_t anhttp2_conn_begin_stream(anhttp2_conn conn);
 int64_t anhttp2_conn_window_update_local(anhttp2_conn conn,
                                          uint64_t stream_id,
                                          uint64_t increment);
+
+/*
+ * Bidirectional connection driver (send-side state machine, HPACK encoder,
+ * outgoing queue, stream/flow-control bookkeeping and automatic policy).
+ *
+ * All functions are incremental and sans-IO: anhttp2_conn_feed() consumes
+ * incoming wire bytes and anhttp2_conn_poll() / anhttp2_conn_outgoing_len()
+ * drain queued outgoing frames. Callers never retain pointers returned to
+ * them; every input span is copied before the call returns.
+ */
+typedef struct anhttp2_setting {
+    uint32_t id;
+    uint32_t reserved;
+    uint64_t value;
+} anhttp2_setting;
+
+enum anhttp2_auto_flags {
+    ANHTTP2_AUTO_SETTINGS_ACK = 1u << 0,
+    ANHTTP2_AUTO_PING_ACK = 1u << 1,
+    ANHTTP2_AUTO_WINDOW_UPDATE = 1u << 2,
+    ANHTTP2_AUTO_GOAWAY = 1u << 3
+};
+
+enum anhttp2_conn_state_flags {
+    ANHTTP2_CONN_STARTED = 1u << 0,
+    ANHTTP2_CONN_PREFACE_QUEUED = 1u << 1,
+    ANHTTP2_CONN_LOCAL_SETTINGS_SENT = 1u << 2,
+    ANHTTP2_CONN_LOCAL_SETTINGS_ACKED = 1u << 3,
+    ANHTTP2_CONN_PEER_SETTINGS_RECEIVED = 1u << 4,
+    ANHTTP2_CONN_GOAWAY_SENT = 1u << 5,
+    ANHTTP2_CONN_GOAWAY_RECEIVED = 1u << 6,
+    ANHTTP2_CONN_ERROR = 1u << 7
+};
+
+/* Local/peer settings values; ids follow RFC 9113 SETTINGS_* (1..6, 8, 9). */
+int64_t anhttp2_conn_set_local_settings_ex(anhttp2_conn conn,
+                                           uint64_t header_table_size,
+                                           uint64_t enable_push,
+                                           uint64_t max_concurrent_streams,
+                                           uint64_t initial_window_size,
+                                           uint64_t max_frame_size,
+                                           uint64_t max_header_list_size);
+int64_t anhttp2_conn_set_auto(anhttp2_conn conn, uint64_t flags);
+uint64_t anhttp2_conn_get_auto(anhttp2_conn conn);
+uint64_t anhttp2_conn_local_setting(anhttp2_conn conn, uint64_t id);
+uint64_t anhttp2_conn_peer_setting(anhttp2_conn conn, uint64_t id);
+uint64_t anhttp2_conn_state_flags(anhttp2_conn conn);
+int64_t anhttp2_conn_error_code(anhttp2_conn conn);
+int64_t anhttp2_conn_last_error(anhttp2_conn conn);
+uint64_t anhttp2_conn_settings_frames_sent(anhttp2_conn conn);
+uint64_t anhttp2_conn_settings_frames_acked(anhttp2_conn conn);
+int64_t anhttp2_conn_local_window(anhttp2_conn conn, uint64_t stream_id);
+int64_t anhttp2_conn_queue_preface(anhttp2_conn conn);
+int64_t anhttp2_conn_start(anhttp2_conn conn);
+
+/* Outgoing control frames and SETTINGS. */
+int64_t anhttp2_conn_submit_settings(anhttp2_conn conn,
+                                     const anhttp2_setting *settings,
+                                     size_t count);
+int64_t anhttp2_conn_submit_local_settings(anhttp2_conn conn);
+int64_t anhttp2_conn_submit_settings_ack(anhttp2_conn conn);
+int64_t anhttp2_conn_submit_ping(anhttp2_conn conn, uint64_t opaque,
+                                 bool ack);
+int64_t anhttp2_conn_submit_goaway(anhttp2_conn conn,
+                                   uint64_t last_stream_id,
+                                   uint64_t error_code,
+                                   const uint8_t *debug, size_t debug_len);
+int64_t anhttp2_conn_submit_rst_stream(anhttp2_conn conn, uint64_t stream_id,
+                                       uint64_t error_code);
+int64_t anhttp2_conn_submit_window_update(anhttp2_conn conn,
+                                          uint64_t stream_id,
+                                          uint64_t increment);
+int64_t anhttp2_conn_submit_priority(anhttp2_conn conn, uint64_t stream_id,
+                                     bool exclusive, uint64_t dependency,
+                                     uint64_t weight);
+
+/* Request/response/trailer headers and DATA submission. */
+int64_t anhttp2_conn_submit_headers(anhttp2_conn conn, uint64_t stream_id,
+                                    const anhttp2_header *headers,
+                                    size_t count, bool end_stream);
+int64_t anhttp2_conn_submit_request(anhttp2_conn conn,
+                                    const anhttp2_header *headers,
+                                    size_t count, bool end_stream,
+                                    uint64_t *stream_id_out);
+int64_t anhttp2_conn_submit_response(anhttp2_conn conn, uint64_t stream_id,
+                                     const anhttp2_header *headers,
+                                     size_t count, bool end_stream);
+int64_t anhttp2_conn_submit_data(anhttp2_conn conn, uint64_t stream_id,
+                                 const uint8_t *data, size_t len,
+                                 bool end_stream);
+
+/* Drain queued outgoing bytes (partial poll advances the queue). */
+int64_t anhttp2_conn_poll(anhttp2_conn conn, uint8_t *out, size_t cap,
+                          size_t *out_len);
+uint64_t anhttp2_conn_outgoing_len(anhttp2_conn conn);
 
 #ifdef __cplusplus
 }
