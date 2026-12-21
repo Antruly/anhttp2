@@ -2108,13 +2108,32 @@
           (do (set w0 (bor w0 (shl v (shl cnt (const u64 3))))))
           (do (set w1 (bor w1 (shl v (shl (sub cnt (const u64 8)) (const u64 3)))))))
         (set cnt (add cnt (const u64 1)))))
-    (let st0 (bytes.store_u64_le_unchecked hb pos w0))
-    (drop st0)
-    (if (gt cnt (const u64 8))
+    (if (lt cnt (const u64 8))
       (do
-        (let st1 (bytes.store_u64_le_unchecked hb (add pos (const u64 8)) w1))
-        (drop st1))
-      (do))
+        (let old0 (bytes.load_u64_le_unchecked hb pos))
+        (let bits0 (shl cnt (const u64 3)))
+        (let low0 (sub (shl (const u64 1) bits0) (const u64 1)))
+        (let merged (bor (band old0 (bitnot low0)) (band w0 low0)))
+        (let st0 (bytes.store_u64_le_unchecked hb pos merged))
+        (drop st0))
+      (do
+        (let st0b (bytes.store_u64_le_unchecked hb pos w0))
+        (drop st0b)
+        (if (gt cnt (const u64 8))
+          (do
+            (let rem1 (sub cnt (const u64 8)))
+            (if (lt rem1 (const u64 8))
+              (do
+                (let old1 (bytes.load_u64_le_unchecked hb (add pos (const u64 8))))
+                (let bits1 (shl rem1 (const u64 3)))
+                (let low1 (sub (shl (const u64 1) bits1) (const u64 1)))
+                (let merged1 (bor (band old1 (bitnot low1)) (band w1 low1)))
+                (let st1 (bytes.store_u64_le_unchecked hb (add pos (const u64 8)) merged1))
+                (drop st1))
+              (do
+                (let st1b (bytes.store_u64_le_unchecked hb (add pos (const u64 8)) w1))
+                (drop st1b))))
+          (do))))
     (return (add pos cnt)))
 
   (fn hp_enc_string_append_at
