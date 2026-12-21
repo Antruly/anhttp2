@@ -104,24 +104,27 @@ def parse_huff():
         assert nb <= 30 and code & ((1 << (32 - nb)) - 1) == 0, (idx, nb, hex(code))
         sym_bytes += struct.pack("<I", code)
         len_bytes.append(nb)
-        lsb = code >> (32 - nb)
-        enc_bytes += struct.pack("<II", lsb, nb)
-    # 128x128 ASCII pair encode table: u32 LE entry = total_bits | (code << 5),
-    # 0 means fall back to two single-symbol steps.
-    pair_bytes = bytearray()
-    for b0 in range(128):
+        # Low 32 bits hold the MSB-aligned code so the streaming encoder can
+        # place it with a single variable left shift.
+        enc_bytes += struct.pack("<II", code, nb)
+    # 256x256 pair encode table indexed by little-endian byte pair
+    # (b0 | b1 << 8): u32 LE entry = low5 bits total_bits, bits5..31 = code
+    # left-aligned in 32 bits (code << (32 - total_bits)); 0 means fall back
+    # to two single-symbol steps (total length > 27).
+    pair_bytes = bytearray(256 * 256 * 4)
+    for b0 in range(256):
         nb0 = syms[b0][0]
         lsb0 = syms[b0][1] >> (32 - nb0)
-        for b1 in range(128):
+        for b1 in range(256):
             nb1 = syms[b1][0]
-            if nb0 <= 8 and nb1 <= 8:
+            tot = nb0 + nb1
+            if tot <= 27:
                 lsb1 = syms[b1][1] >> (32 - nb1)
-                tot = nb0 + nb1
                 code = (lsb0 << nb1) | lsb1
-                ent = tot | (code << 5)
+                ent = (code << (32 - tot)) | tot
             else:
                 ent = 0
-            pair_bytes += struct.pack("<I", ent)
+            struct.pack_into("<I", pair_bytes, ((b0 | (b1 << 8)) * 4), ent)
     # 8-bit fast decode table: 256 x u32 LE entries.  bits = low byte
     # (5..8 for a complete symbol, 0 for a prefix of a longer code);
     # sym = byte 1.  Every 8-bit prefix is either a complete code or a
@@ -244,12 +247,12 @@ def main():
     (return """
     body += lit(sym) + b"))\n\n"
     body += b"""  (fn huff_enc
-    (doc "Huffman encoder packed table: 257 x u64 LE entries, low32 = right-aligned code, high32 = bit length.")
+    (doc "Huffman encoder packed table: 257 x u64 LE entries, low32 = MSB-aligned 32-bit code, high32 = bit length.")
     (params) (ret string) (effects)
     (return """
     body += lit(enc) + b"))\n\n"
     body += b"""  (fn huff_pair
-    (doc "ASCII Huffman pair encode table: 128x128 u32 LE entries (index b0<<7|b1), low 5 bits = total bit length, bits 5..20 = combined code, 0 = fallback.")
+    (doc "Huffman pair encode table: 256x256 u32 LE entries (index b0|(b1<<8)), low 5 bits = total bit length, bits 5..31 = code left-aligned in 32 bits, 0 = fallback.")
     (params) (ret string) (effects)
     (return """
     body += lit(pair) + b"))\n\n"
