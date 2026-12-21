@@ -718,6 +718,32 @@ def test_views_and_batch(c):
     c.conn_free(cli); c.conn_free(srv); c.conn_free(cli2); c.conn_free(srv2)
 
 
+def test_closed_stream_classification(c):
+    # HEADERS after END_STREAM closes from both sides -> connection STREAM_CLOSED.
+    cli, srv = c.pair()
+    sid, _ = feed_request(c, cli, srv, b"/closed", end_stream=True)
+    rarr, rrefs = c.headers([(b":status", b"200")])
+    check(c.conn_submit_response(srv, sid, rarr, 1, True) == OK, "close resp")
+    rc, _, ec, _, _ = c.feed_events(cli, c.poll_all(srv))
+    check(rc == 0 and ec == 0, "client response")
+    raw = (b"\x00\x00\x00" + bytes([1, 4]) + struct.pack(">I", sid))
+    rc, _, ec, _, evs = c.feed_events(srv, raw)
+    check(rc == 2 and ec == 5, "HEADERS on END_STREAM-closed stream is conn error")
+    c.conn_free(cli); c.conn_free(srv)
+    # HEADERS after RST-closed stream -> stream STREAM_CLOSED error.
+    cli, srv = c.pair()
+    sid, _ = feed_request(c, cli, srv, b"/rstclosed", end_stream=False)
+    check(c.conn_submit_rst_stream(cli, sid, 8) == OK, "rst close")
+    rc, _, ec, _, _ = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0 and ec == 0, "server sees rst")
+    raw2 = (b"\x00\x00\x00" + bytes([1, 4]) + struct.pack(">I", sid))
+    rc, _, ec, _, evs = c.feed_events(srv, raw2)
+    check(rc == 0 and ec == 0 and
+          any(e["type"] == 11 and e["aux1"] == 5 for e in evs),
+          "HEADERS on RST-closed stream is stream error")
+    c.conn_free(cli); c.conn_free(srv)
+
+
 def main():
     c = FeatureCapi(LIB)
     test_extended_connect(c)
@@ -729,6 +755,7 @@ def main():
     test_extension_frames(c)
     test_stream_events_user_data(c)
     test_views_and_batch(c)
+    test_closed_stream_classification(c)
     print(f"capi_feature_smoke: {base.CASES} checks PASS")
     return 0
 

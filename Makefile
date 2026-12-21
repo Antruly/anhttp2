@@ -39,7 +39,7 @@ LIBSRC := src/capi.anl src/model.anl src/tables.anl src/huffman.anl \
 
 .PHONY: all prepare check build build-baseline build-diff build-bench \
         test diff-test split-test bench lib capi-smoke capi-test \
-        capi-driver-test capi-feature-test capi-leak-test bench-capi bench-flow build-flow-bench clean
+        capi-driver-test capi-feature-test capi-leak-test bench-capi bench-flow build-flow-bench h2spec-test clean
 
 all: build
 
@@ -148,6 +148,9 @@ build-flow-bench: lib prepare
 
 bench-flow: build-flow-bench
 	python3 tests/bench/run_flow_bench.py
+
+h2spec-test: lib
+	H2SPEC="$${H2SPEC:-/tmp/h2spec}" ./tests/h2spec_test.sh
 
 bench-capi: lib prepare
 	$(CC) -O3 -g -fno-ipa-cp -fno-ipa-cp-clone -Iinclude tests/bench/bench_capi.c \

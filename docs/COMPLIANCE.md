@@ -127,16 +127,26 @@ dynamic table size in bytes:
 - connection enforces content-length totals against DATA lengths and at remote
   END_STREAM.
 
-Known differences/limitations:
+HTTP/2 feature updates and remaining limits:
 
-- `PRIORITY` header field parsing (RFC 9218 extpri) is not implemented; it is
-  treated as an ordinary header.
-- Informational (1xx) response sequences are not tracked specially by
-  `conn.anl`; a second HEADERS frame on a response stream is treated as trailers.
-- Cookie header splitting/coalescing is not performed (the library exposes the
-  original `cookie` header line unchanged).
-- `:protocol` validation ignores the received `SETTINGS_ENABLE_CONNECT_PROTOCOL`
-  value (the API accepts a `connect_protocol` boolean).
+- `:protocol` is validated as a non-empty HTTP token and enabled only when the
+  local connection advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`; the client
+  driver requires the peer's setting 8 before submitting a request with
+  `:protocol`. The receiver accepts extended CONNECT (`CONNECT` + `:scheme` +
+  `:path` + `:authority` + `:protocol`) when enabled; no separate WebSocket
+  handshake state machine is stored beyond the CONNECT stream semantics.
+- Informational 1xx response HEADERS keep the stream open, are surfaced with
+  event `aux1=1`, do not count as final headers/trailers, and reject
+  `END_STREAM`; the following final response is validated normally.
+- Duplicate regular headers and multiple `cookie` lines are accepted and
+  preserved individually in order (no automatic split/coalescing); duplicate
+  pseudo-headers and duplicate/invalid `content-length` remain rejected.
+- RFC 9218 `priority` header values and PRIORITY_UPDATE payloads are parsed by
+  `anhttp2_priority_parse` / exposed through PRIORITY_UPDATE events; the library
+  does not yet enforce urgency/incremental scheduling on outbound DATA (FIFO).
+- Send-side header submission checks syntax/order/list size, `:protocol` gating
+  and padding, but does not re-run full request pseudo-header/content-length
+  validation; receive-side validation remains authoritative.
 
 ## Connection and stream state machine
 
@@ -165,20 +175,62 @@ Known differences/limitations:
   caller's buffer for DATA/unknown-frame payloads, and decoded header accessors
   (`conn_ev_hdr_*`).
 
-Known differences from nghttp2's session layer:
+Known differences from nghttp2's session layer and supported scope:
 
 - nghttp2 occasionally escalates a stream-level condition (for example DATA on a
   half-closed(remote) stream) to connection termination; anhttp2 emits a stream
-  error event and keeps the connection alive per RFC 9113 5.1.
+  error event and keeps the connection alive per RFC 9113 5.1. HEADERS on a
+  stream closed by END_STREAM is a connection `STREAM_CLOSED` error, HEADERS on
+  a RST-closed stream is a stream `STREAM_CLOSED` error, and a never-opened
+  lower peer stream id is connection `PROTOCOL_ERROR`, using a bounded
+  64-entry recent-closed ring.
 - Header blocks are buffered until END_HEADERS before HPACK decoding, so a
   header block is decoded atomically rather than incrementally partially.
-- There is no outbound send queue/serialisation state machine; frame
-  serialisers are standalone APIs and flow-control send windows are tracked for
-  accounting/accessors.
-- `PUSH_PROMISE` reception is implemented on the client role (promised streams
-  enter reserved(remote)); server-side push allocation APIs are not provided.
+- The bidirectional sans-IO driver (`src/conn.anl` + C ABI) queues HEADERS/
+  CONTINUATION, flow-controlled DATA (including optional PADDING), SETTINGS,
+  PING, WINDOW_UPDATE, RST_STREAM, GOAWAY, PRIORITY, PUSH_PROMISE and extension
+  frames (ALTSVC/ORIGIN/PRIORITY_UPDATE), with automatic SETTINGS/PING ACKs,
+  WINDOW_UPDATE replenishment, GOAWAY on connection error, graceful shutdown
+  notice/final GOAWAY drain tracking and a sans-IO SETTINGS ACK timeout clock.
+- Server push submission creates reserved(local) promised streams, sends
+  PUSH_PROMISE (with CONTINUATION splitting) and allows response/data on the
+  promised stream until closed; receiving PUSH_PROMISE is rejected when local
+  ENABLE_PUSH=0. Peer `ENABLE_PUSH=0` refuses send-side push.
+- Outbound DATA padding is charged to connection/stream send windows as the
+  full padded frame payload; received DATA deducts the full padded length while
+  events expose only the unpadded data span. HEADERS padding applies to the
+  first HEADERS frame only.
+- Extension frames: ALTSVC (0x0a), ORIGIN (0x0c) and PRIORITY_UPDATE (0x10) are
+  validated, surfaced as typed events (raw payload in `event_data`, field
+  metadata in aux1/aux2) and can be submitted; malformed ALTSVC/ORIGIN/
+  PRIORITY_UPDATE payloads return connection errors. Unknown frames still
+  surface as UNKNOWN events. RFC 9218 Priority field parsing is provided as
+  `anhttp2_priority_parse`; outbound scheduling remains FIFO/per-stream ordered
+  (no weighted dependency scheduler).
+- Stream user_data and opt-in STREAM_CLOSE events (`ANHTTP2_OPT_STREAM_CLOSE_
+  EVENTS`) are exposed through the C ABI; there is no C callback function
+  pointer API (explicit event pull + batched `anhttp2_event` reads + borrowed
+  views instead). No automatic RST_STREAM is emitted for received stream
+  errors.
 - Content-length mismatch and HTTP semantic errors are reported as stream
   `PROTOCOL_ERROR` events, matching nghttp2's `NGHTTP2_ERR_HTTP_HEADER` mapping.
+
+## h2spec 2.6.0
+
+`h2spec 2.6.0` was run against a minimal h2c server harness
+(`tests/h2spec_server.py`) that embeds the anhttp2 C ABI driver: it feeds
+received bytes through `anhttp2_conn_feed`, answers valid requests with 200
+HEADERS + "success" DATA, forwards auto SETTINGS/PING/WINDOW_UPDATE/GOAWAY
+output, and encodes RST_STREAM for received stream-error events. This is a
+library-driven h2c harness (no TLS, no libuvcpp/HttpArena adapter):
+
+```
+146 tests, 146 passed, 0 skipped, 0 failed
+```
+
+The previously reported `HPACK 5.2.1` Huffman padding >7-bit failure is fixed
+and covered by `tests/logic_test.anl` (`huff-decode ff`, `1c64ff` and HPACK
+block `0081ff00` must fail with `hp_err_huffman`).
 
 ## Repository validation summary
 
@@ -192,3 +244,15 @@ Known differences from nghttp2's session layer:
   boundary plus byte-by-byte feeding (744 split feeds).
 - `tests/fuzz_test.py`: 301 random connection streams split-equivalence, 1500
   random HPACK blocks, 600 Huffman round-trips, 800 random Huffman inputs.
+- `tests/capi_feature_smoke.py` / `tests/capi_c_feature_smoke.c`: 522 + 15 checks
+  for extended CONNECT, push, padding/flow control, 1xx/cookies/duplicates,
+  GOAWAY drain, SETTINGS timeout, extension frames, RFC 9218 parsing, stream
+  close/user_data, borrowed views and batch event reads.
+- `make capi-leak-test`: 0 KB RSS growth after warmup for 0/1 KiB/16 KiB bodies
+  and 100k 1-byte request cycles (previous repro: linear ~312 B/request headers
+  only and ~20 KiB/request for 16 KiB bodies; 100k requests 3.6→41.5 MiB).
+- `make h2spec-test` (with `H2SPEC=/path/to/h2spec`): h2spec 2.6.0 h2c
+  146/146 against the library-driven server harness.
+- `make bench-flow`: alternating full-flow request/response, 1 KiB body, small
+  window, 32 KiB stream, push promise and RST close benchmarks against nghttp2
+  sessions (results in `docs/BENCHMARKS.md`).

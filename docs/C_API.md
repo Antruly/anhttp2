@@ -5,7 +5,7 @@ other runtimes that need HTTP/2 framing, HPACK and a full sans-IO
 connection driver (receive-side events plus outgoing queue, HPACK encoder,
 stream/flow-control state and automatic ACKs) without embedding the AnLang
 toolchain. The implementation lives in
-[`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 115
+[`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 144
 plain C symbols with the `anhttp2_` prefix. Public declarations are in
 [`include/anhttp2.h`](../include/anhttp2.h) (`extern "C"` guards included).
 
@@ -20,9 +20,13 @@ depends only on `libc.so.6` (the AnLang runtime is linked statically).
 ```sh
 make lib          # anlangc build --shared src/capi.anl -> build/libanhttp2.so
 make capi-smoke   # ctypes smoke + CLI differential cross-check (requires build)
-make capi-test    # capi-smoke + capi-driver-test + C11 smoke
+make capi-test    # smoke + driver + feature + leak tests + C11 smokes
 make capi-driver-test  # driver ctypes smoke + C11 driver smoke
+make capi-feature-test # push/padding/extensions/views/batch tests
+make capi-leak-test    # RSS regression (0/1KiB/16KiB/100k requests)
 make bench-capi   # C ABI microbenchmark on tests/bench/messages.bin
+make bench-flow   # full-flow alternating benchmark vs nghttp2 sessions
+H2SPEC=/tmp/h2spec make h2spec-test  # library-driven h2c h2spec 2.6.0
 ```
 
 With a custom toolchain:
@@ -132,7 +136,7 @@ still reports `9 + header_length` for a complete stream-error frame.
 
 ## Exported symbols
 
-All 115 exported symbols use the `anhttp2_` prefix:
+All 144 exported symbols use the `anhttp2_` prefix:
 
 ```text
 # HPACK and error names (21)
@@ -201,6 +205,22 @@ anhttp2_conn_submit_priority, anhttp2_conn_submit_request
 anhttp2_conn_submit_response, anhttp2_conn_submit_rst_stream
 anhttp2_conn_submit_settings, anhttp2_conn_submit_settings_ack
 anhttp2_conn_submit_window_update
+
+# Full-feature extensions (29)
+anhttp2_conn_set_local_setting, anhttp2_conn_set_options, anhttp2_conn_get_options
+anhttp2_conn_stream_set_user_data, anhttp2_conn_stream_user_data
+anhttp2_conn_event_stream_user_data, anhttp2_conn_event_get
+anhttp2_conn_events_get, anhttp2_conn_event_data_view
+anhttp2_conn_event_header_view, anhttp2_frame_payload_view
+anhttp2_frame_data_view, anhttp2_hpack_result_header_name_view
+anhttp2_hpack_result_header_value_view, anhttp2_conn_submit_headers_padded
+anhttp2_conn_submit_data_padded, anhttp2_conn_submit_push_promise
+anhttp2_conn_submit_shutdown_notice, anhttp2_conn_active_streams
+anhttp2_conn_drain_complete, anhttp2_conn_last_stream_id_processed
+anhttp2_conn_set_settings_timeout, anhttp2_conn_get_settings_timeout
+anhttp2_conn_set_clock_ms, anhttp2_conn_check_settings_timeout
+anhttp2_conn_submit_altsvc, anhttp2_conn_submit_origin
+anhttp2_conn_submit_priority_update, anhttp2_priority_parse
 ```
 ## HPACK
 
@@ -540,6 +560,112 @@ local settings is unchanged.
   returns; output queue storage is owned by the connection and freed by
   `anhttp2_conn_free()`.
 
+### Full-feature layer (push, padding, shutdown, extensions, borrow/batch)
+
+- **Borrowed reads and batch events.** `anhttp2_conn_event_data_view(conn, i,
+  &ptr, &len)` returns a borrowed pointer to a DATA/extension event payload
+  (external events point into the connection's reused input copy; split-frame
+  internal events are materialized once into a connection scratch buffer).
+  `anhttp2_conn_event_header_view(conn, i, j, is_value, &ptr, &len)` materializes
+  all headers of event `i` once into per-connection header scratch and returns
+  borrowed name/value pointers; pointers remain valid until the next feed,
+  header materialization of another event, or free. `anhttp2_conn_event_get`
+  fills one `anhttp2_event` (type, stream, flags, len, aux1..aux3, user_data,
+  header_count, setting_count; 80 bytes) and `anhttp2_conn_events_get` batch-reads
+  up to `max` events starting at `start`. `anhttp2_frame_payload_view` /
+  `anhttp2_frame_data_view` borrow frame spans until `anhttp2_frame_result_free`,
+  and `anhttp2_hpack_result_header_{name,value}_view` borrow result header spans
+  until `anhttp2_hpack_result_free`. Copy accessors remain unchanged.
+- **Stream user_data and close events.** `anhttp2_conn_stream_set_user_data` /
+  `anhttp2_conn_stream_user_data` store an opaque 64-bit value in the active
+  stream record (stream record fields 10/11). `anhttp2_conn_set_options(conn,
+  flags)` with `ANHTTP2_OPT_STREAM_CLOSE_EVENTS` (bit 0) enables
+  `ANHTTP2_EV_STREAM_CLOSE` (type 12) events emitted when a stream is removed:
+  event stream id, `aux1` = error code (`0` normal end/RST NO_ERROR, or HTTP/2
+  code/stream error), and `event_stream_user_data()` carries the stored
+  user_data. Default options are 0 to keep older event consumers unchanged.
+- **Padded submission and exact flow control.**
+  `anhttp2_conn_submit_data_padded(conn, stream, data, len, end_stream, padded,
+  pad_len)` and `anhttp2_conn_submit_headers_padded(conn, stream, headers,
+  count, end_stream, padded, pad_len)` add RFC 9113 PADDED framing (pad length
+  0..255). Outbound DATA padding is charged to connection and stream send
+  windows as `data + 1 + pad_len` per frame (blocked until the window covers the
+  overhead too); HEADERS padding applies only to the first HEADERS frame while
+  CONTINUATION slices remain within `MAX_FRAME_SIZE`. Received DATA windows
+  already deduct the full padded frame length while DATA events expose only the
+  unpadded payload.
+- **Server push.** `anhttp2_conn_submit_push_promise(conn, parent_stream_id,
+  headers, count, &promised_stream_id)` is server-only, requires an active
+  parent stream in `open`/`half-closed(remote)`, peer `ENABLE_PUSH=1`, and peer
+  `MAX_CONCURRENT_STREAMS` headroom. It HPACK-encodes the promised request
+  headers, allocates the next even local stream in `reserved(local)` state,
+  queues PUSH_PROMISE (splitting with CONTINUATION on parent `MAX_FRAME_SIZE`),
+  and returns the promised id; the response is submitted with
+  `anhttp2_conn_submit_response`/`submit_data` (sending HEADERS on
+  `reserved(local)` moves it to `half-closed(remote)`). A client with
+  `LOCAL ENABLE_PUSH=0` rejects incoming PUSH_PROMISE with connection
+  PROTOCOL_ERROR; a server rejects client-sent PUSH_PROMISE.
+- **Graceful shutdown and drain.**
+  `anhttp2_conn_submit_shutdown_notice(conn)` queues GOAWAY(last_stream_id=
+  2^31-1, NO_ERROR), sets `ANHTTP2_CONN_SHUTDOWN_NOTICE` and stops new local
+  streams; `anhttp2_conn_submit_goaway(conn, last_stream_id, code, debug,
+  debug_len)` queues the final GOAWAY (use
+  `anhttp2_conn_last_stream_id_processed()` for the highest processed peer
+  stream). `anhttp2_conn_active_streams()` and
+  `anhttp2_conn_drain_complete()` expose drain progress (true when GOAWAY was
+  sent and no active streams remain). After receiving GOAWAY, new local streams
+  are refused (`-107`) and new peer streams above the received last stream id
+  get a stream REFUSED_STREAM error.
+- **SETTINGS timeout (sans-IO clock).**
+  `anhttp2_conn_set_settings_timeout(ms)` / `get_settings_timeout` arm an ACK
+  timeout (0 disables); `anhttp2_conn_set_clock_ms(now)` supplies monotonic time
+  used when SETTINGS are queued; `anhttp2_conn_check_settings_timeout(now)`
+  returns `1` and queues GOAWAY(SETTINGS_TIMEOUT=4) (state flag
+  `ANHTTP2_CONN_SETTINGS_TIMEOUT`) on expiry, `0` otherwise; it fires once per
+  outstanding timeout. ACKed SETTINGS never time out.
+- **Extended CONNECT, 1xx, cookies and duplicates.**
+  `anhttp2_conn_set_local_setting(conn, id, value)` validates/applies ids 1..6,
+  8, 9 without queuing a frame; ids 8/9 are included in
+  `submit_local_settings` once set. The connection passes local
+  `ENABLE_CONNECT_PROTOCOL` into lazy HTTP validation and validates `:protocol`
+  as a non-empty HTTP token; client `submit_request` requires the peer to have
+  advertised `ENABLE_CONNECT_PROTOCOL=1` when a `:protocol` header is present
+  (`-101` otherwise). Informational 1xx response HEADERS keep the stream open,
+  are marked by HEADERS event `aux1=1`, do not count as trailers, and reject
+  `END_STREAM` with a stream PROTOCOL_ERROR. Duplicate regular headers and
+  `cookie` lines are accepted/preserved individually (no automatic
+  split/coalescing); duplicate pseudo-headers and duplicate content-length
+  remain invalid. HEADERS on a recently closed stream is classified as a
+  connection STREAM_CLOSED error when closed by END_STREAM, as a stream
+  STREAM_CLOSED error when closed by RST, and as connection PROTOCOL_ERROR for
+  a never-opened lower stream id (bounded 64-entry recent-closed ring).
+- **Extension frames and RFC 9218.**
+  Incoming ALTSVC (`0x0a`), ORIGIN (`0x0c`) and PRIORITY_UPDATE (`0x10`) are
+  validated and surfaced as events 13/14/15 with raw payload via `event_data`:
+  ALTSVC `aux1=origin_len, aux2=alt_svc_len`; ORIGIN `aux1=origin_count`;
+  PRIORITY_UPDATE `aux1=prioritized_stream_id, aux2=priority_value_len` with
+  event payload being the Priority field value (ORIGIN must be stream 0,
+  PRIORITY_UPDATE stream 0 with >=4 payload bytes, ALTSVC payload >=2 and
+  origin length in range; malformed structures return the corresponding
+  connection error). Submit APIs: server-only
+  `anhttp2_conn_submit_altsvc(conn, stream_id, origin, origin_len, altsvc,
+  altsvc_len)`, server-only `anhttp2_conn_submit_origin(conn, const
+  anhttp2_origin*, count)`, client-only `anhttp2_conn_submit_priority_update(
+  conn, element_stream_id, priority, len)` (no-op returning OK when peer did not
+  enable `NO_RFC7540_PRIORITIES=1`, len <=16380). `anhttp2_priority_parse`
+  parses RFC 9218 Priority field values (`u=0..7`, `i`, `i=?0/?1`) into
+  urgency (default 3) and incremental (default 0), returning `0` valid or `-1`
+  malformed. Unknown frame types still surface as `ANHTTP2_EV_UNKNOWN` with
+  raw payload; scheduling remains FIFO/per-stream ordered (no weighted
+  dependency scheduler).
+- **Reuse and C ABI overhead.** `anhttp2_conn_feed` reuses one connection-owned
+  input buffer (and a connection-owned leftover bytes buffer for split frames);
+  header submission and HPACK encoder encode reuse scratch bytes/vec buffers;
+  frame parse embeds its input and carrier in one bytes allocation and uses
+  unchecked carrier stores; HPACK decode embeds the decoded header body in the
+  result handle and transfers the span vector without copying. The C API
+  microbenchmark results are in [BENCHMARKS.md](BENCHMARKS.md).
+
 ## Thread safety and integration notes (libuvcpp / HttpArena)
 
 The C ABI now covers the send-side pieces needed by a sans-IO C++ HTTP/2
@@ -562,33 +688,30 @@ before.
 
 Remaining gaps and unsupported items:
 
-1. **No server push submission.** Receiving `PUSH_PROMISE` events is supported,
-   but there is no `submit_push_promise`/reserved-local send path, and
-   `SETTINGS_ENABLE_PUSH` is tracked/validated rather than enforcing push
-   refusal beyond the existing receive-side rules.
-2. **No priority scheduling / RFC 9218.** `submit_priority` emits a PRIORITY
-   frame; queued DATA is drained FIFO per stream/control order without
-   dependency weights or RFC 9218 PRIORITY headers.
-3. **Send-side HTTP semantics are intentionally partial.** Syntax, flags,
-   order and header-list size are checked; required pseudo headers,
-   content-length matching, 1xx informational response sequencing, cookie
-   splitting/coalescing and `:protocol` validation against SETTINGS remain
-   inherited validation/receiver concerns (`COMPLIANCE.md`).
-4. **No explicit `stream_close` event or user-data callbacks.** Stream closure
-   is observed via stream state (`-1`/removed), RST_STREAM, GOAWAY and
-   STREAM_ERROR events; there is no per-stream close callback. No automatic
-   RST_STREAM is sent for received stream errors.
-5. **No SETTINGS timeout or implicit RTT accounting.** SETTINGS ACKs are
-   queued/observed but not timed; connection error GOAWAY debug data is empty
-   unless submitted explicitly.
-6. **Blocked queue visibility is coarse.** Callers see `outgoing_len`,
-   per-stream `peer_window()` and normal WINDOW_UPDATE/SETTINGS events; there is
-   no separate blocked-event callback.
-7. **Copy and allocation overhead.** Feed, header encode and poll copy through
-   caller buffers/private queues; the existing C ABI microbenchmark
-   (`docs/BENCHMARKS.md`) quantifies parse/decode/encode overhead. A
-   driver-specific microbenchmark was not added (optional); the driver smoke
-   tests are functional/compliance tests, not HttpArena results.
+1. **Priority scheduling.** PRIORITY frames and RFC 9218 Priority field
+   parsing/PRIORITY_UPDATE events are supported, but the outbound pending queue
+   is FIFO per stream/control order; there is no weighted dependency tree or
+   RFC 9218 urgency scheduler.
+2. **Send-side HTTP semantics remain intentionally partial.** Syntax, flags,
+   order, header-list size, extended CONNECT gating/`:protocol` token gating and
+   basic 1xx/padding rules are checked; required pseudo headers, request/response
+   content-length validation and full WebSocket handshake state are receiver
+   validation/application concerns (`COMPLIANCE.md`).
+3. **Callbacks/options contract.** There is no C function-pointer callback API;
+   the explicit event-pull contract adds `anhttp2_event` batch reads, borrowed
+   views and connection options (`ANHTTP2_OPT_STREAM_CLOSE_EVENTS`).
+4. **No automatic RST_STREAM for received stream errors.** The driver reports
+   `ANHTTP2_EV_STREAM_ERROR`/user_data close events; callers submit RST_STREAM
+   (or encode raw frames) when their role requires one.
+5. **Cookie handling.** Duplicate `cookie` header lines are preserved
+   unchanged; the library does not split/coalesce them automatically.
+6. **Closed-stream classification history.** A bounded 64-entry recent-closed
+   ring distinguishes END_STREAM-closed, RST-closed and never-opened smaller
+   stream ids for HEADERS error classification; older closed ids are treated as
+   idle.
+7. **Feed copies input once.** Borrowed views are zero-copy reads after feed;
+   feed itself still copies bytes into the connection's reused buffer (no raw
+   pointer-to-string primitive exists to wrap caller memory directly).
 
 ## Microbenchmark
 

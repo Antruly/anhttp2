@@ -32,10 +32,18 @@ and hidi/hpack.
 - **HTTP semantics**: pseudo-header ordering/duplication, lowercase names,
   forbidden connection headers, `te: trailers`, content-length consistency,
   request/response/trailer validation.
-- **Connection**: server preface, SETTINGS application, CONTINUATION
-  sequencing, stream id/state rules, flow control windows, MAX_CONCURRENT_STREAMS,
+- **Connection**: server preface, SETTINGS application (including
+  ENABLE_CONNECT_PROTOCOL/NO_RFC7540_PRIORITIES and a sans-IO SETTINGS ACK
+  timeout), CONTINUATION sequencing, stream id/state rules, flow control
+  windows (exact padded DATA accounting), MAX_CONCURRENT_STREAMS,
   MAX_HEADER_LIST_SIZE, PING/GOAWAY/RST_STREAM/PRIORITY, incremental split-safe
   `conn_feed`, event queue and header accessors.
+- **Full bidirectional driver**: request/response/headers/DATA submission,
+  optional DATA/HEADERS padding, server push (`PUSH_PROMISE` + promised
+  streams), two-phase graceful shutdown/drain, 1xx response sequencing,
+  duplicate/cookie handling, extended CONNECT `:protocol` gating, ALTSVC/
+  ORIGIN/PRIORITY_UPDATE extension frames, RFC 9218 Priority parsing, stream
+  user_data and opt-in close events, borrowed views and batch event reads.
 
 ## Quick start
 
@@ -143,7 +151,7 @@ connection `COMPRESSION_ERROR`, semantic errors are stream `PROTOCOL_ERROR`.
 
 ### C ABI (`include/anhttp2.h`, `src/capi.anl`)
 
-`make lib` builds `build/libanhttp2.so` exporting 115 `anhttp2_*` C symbols for
+`make lib` builds `build/libanhttp2.so` exporting 144 `anhttp2_*` C symbols for
 C/C++ consumers (for example a libuvcpp HTTP/2 layer): HPACK decoder/encoder
 handles with result accessors and table size updates, a per-header flags
 variant `hpack_enc_encode_flags` for never-indexed/sensitive and without-index
@@ -194,6 +202,17 @@ codes, the full symbol list and remaining libuvcpp integration gaps.
   partial poll retries, HPACK table-size sync and error/invalid-handle paths;
   emitted frames/blocks are also checked with the standalone frame/HPACK APIs.
   Run with `make capi-driver-test` (also part of `make capi-test`).
+- `tests/capi_feature_smoke.py` (ctypes, 522 checks) and
+  `tests/capi_c_feature_smoke.c` (C11, 15 checks): extended CONNECT, server
+  push, padded DATA/HEADERS + flow-control accounting, 1xx/cookie/duplicates,
+  graceful shutdown/drain, SETTINGS timeout, ALTSVC/ORIGIN/PRIORITY_UPDATE,
+  RFC 9218 parsing, stream user_data/close events, borrowed views and batch
+  event reads.
+- `tests/capi_leak_test.c` (`make capi-leak-test`): 0 KB RSS growth after
+  warmup for 0/1 KiB/16 KiB bodies and 100k 1-byte request cycles; RSS settles
+  after `conn_free`.
+- `tests/h2spec_test.sh` + `tests/h2spec_server.py`: optional h2spec 2.6.0 h2c
+  run against the library-driven C ABI server (146/146 verified).
 - See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for the whitelist, RFC citations
   and known limitations; C ABI details are in [docs/C_API.md](docs/C_API.md).
 
@@ -205,36 +224,32 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
 `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 
-A separate C ABI microbenchmark (`make bench-capi`, C ABI ns/op and Callgrind Ir/op, not an HttpArena result) is recorded in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Round-6 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native beats nghttp2 on all
-nine workloads by **2.27x-5.78x** (all nine >= 2.27x, i.e. 9/9 >= 2.2x) and
-hidi on seven workloads by **2.12x-5.23x**; the two remaining hidi ratios are
-`huffman_decode` **1.73x** (up from 1.42x) and `data_16k` **1.53x**. `data_16k`
-is **157.9 ns** (3.73x nghttp2, 1.53x hidi) with the unchanged round-5 harness
-checksum; `huffman_decode` is **9.28 us** (2.27x nghttp2 / 1.73x hidi) using
-the split 14-bit decode tables, two-step unrolled loop and 48-bit refill, and
-`hpack_encode_100` is **8.59 us** (2.60x / 2.71x) with the direct byte-pair
-Huffman table and 32-bit shift-register encoder. `hpack_decode_browser` is
-2.53x / 2.21x, `hpack_decode_100` 2.43x / 2.69x, `request_stream` 5.78x /
-2.12x and `headers_block` 2.57x / 2.31x. The `huffman_decode_into`
-caller-buffer path measures **6.77 us/op** and **2.82 MB** peak RSS for the
-same bundle (isolated process 1.84 MB, 6.45 us), below hidi's 3.56 MB; with
-the legacy string-returning API the bundle peaks at **10.59 MB** (round 5:
-10.45 MB; the ~0.14 MB increase is from the larger read-only decode tables),
-of which ~8 MB is immutable decoded strings retained by the runtime for the
-2,000-iteration `huffman_decode` loop. The hard wall target of >= 2x nghttp2
-on every workload is met; hidi is >= 2x on 7/9 and improved on the remaining
-two (`data_16k` is checksum/harness-bound). Remaining bottlenecks and needed
-runtime primitives (string free/arena reset, no-zero length advance) are
-documented in `docs/BENCHMARKS.md`. No workloads or measurement rules were
-changed to hide any gap.
+A separate C ABI microbenchmark (`make bench-capi`), a full-flow benchmark
+against nghttp2 sessions (`make bench-flow`), and leak/RSS results are recorded
+in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Round-7 (full-feature branch)
+measured 8/9 >=2.27x vs nghttp2 in a heavily loaded shared-host capture
+(`hpack_encode_browser` 2.15x; an earlier same-branch capture 2.31x-5.18x) and
+vs hidi 1.80x on string-returning `huffman_decode` (**2.28x** with
+`huffman_decode_into` caller-buffer mode, disclosed) and 1.59x on `data_16k`
+(checksum/harness-bound, not met); no workloads, iterations, message sets or
+checksum semantics were changed to hide gaps. The full-flow benchmark covers
+request/response, 1 KiB body, small-window flow control, 32 KiB stream, push
+promise and RST close; anhttp2 is at/near parity on no-body/small-window/push
+and slower on 32 KiB stream (driver DATA copy vs nghttp2 zero-copy provider)
+and RST close. Frame-parse C ABI overhead dropped from 100.8 ns / 14.90x
+direct to 68.9 ns / 11.95x in the loaded capture (47.1 ns / 7.74x on a lighter
+run; Ir/op 720). See `docs/BENCHMARKS.md` for full tables and RSS.
 
 ## Status
 
-Pre-1.0. Functional scope of the original project brief is implemented and
-tested; performance work continues toward the stage-2 target. See
-[CHANGELOG.md](CHANGELOG.md) for the feature list and
-[docs/COMPLIANCE.md](docs/COMPLIANCE.md) for compliance notes.
+Pre-1.0. Receive and bidirectional driver, HTTP semantics, server push,
+padding, graceful shutdown, extension frames, RFC 9218 parsing, borrowed C ABI
+views/batch events and h2spec 146/146 are implemented and tested. Remaining
+limits: FIFO priority scheduling (no weighted RFC 9228/9218 scheduler), no
+function-pointer callback layer (explicit event contract instead), no automatic
+RST_STREAM on stream errors, and send-side HTTP validation remains deliberately
+basic. See [CHANGELOG.md](CHANGELOG.md) and
+[docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
 ## License
 

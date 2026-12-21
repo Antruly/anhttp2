@@ -9,6 +9,21 @@ Entries are generated from conventional commit subjects.
 
 ### Added
 
+- Server push submission (`submit_push_promise`, reserved(local) promised
+  streams, PUSH_PROMISE splitting), ENABLE_PUSH send/receive gating.
+- Optional DATA/HEADERS padding with exact flow-control deduction on both
+  directions.
+- Graceful shutdown notice/final GOAWAY drain tracking and SETTINGS ACK timeout
+  clock APIs.
+- ALTSVC/ORIGIN/PRIORITY_UPDATE frame events/submission, RFC 9218 Priority field
+  parser, stream user_data and opt-in STREAM_CLOSE events, `anhttp2_event`
+  batch reads and borrowed header/DATA/frame/HPACK views.
+- Extended CONNECT `:protocol` gating and token validation, informational 1xx
+  response sequencing, duplicate cookie/header preservation, closed-stream
+  HEADERS error classification with a bounded recent-closed ring.
+- Full-flow benchmark vs nghttp2 sessions (`make bench-flow`), library-driven
+  h2spec server/test scripts, C leak/RSS and feature regression tests.
+
 - Frame layer: 9-byte header plus DATA, HEADERS, PRIORITY, RST_STREAM,
   SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION and unknown
   frames; parse/serialise with connection/stream error classification.
@@ -158,6 +173,15 @@ Entries are generated from conventional commit subjects.
   the 2x-capacity scratch buffer.
 
 ### Fixed
+
+- Per-request C ABI/driver memory leak from immutable-string allocations in
+  frame serialization, event header/data views and C API copies; feed buffers
+  and serialization/encoding/header scratch are reused (0 KB RSS growth after
+  warmup across 100k requests and 1/16/32 KiB bodies).
+- Huffman padding longer than 7 bits is rejected with `COMPRESSION_ERROR`
+  (h2spec 5.2.1; h2spec 2.6.0 h2c now 146/146).
+- Stream hash-table tombstone saturation/duplicate insertion on long-lived
+  push/close workloads.
 
 - Connection fast-path HTTP validation now rejects control bytes in header
   values (the block-level control-byte scan result was previously unused),
