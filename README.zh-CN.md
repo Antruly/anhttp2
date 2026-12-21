@@ -40,7 +40,7 @@ make check
 make build
 make test          # logic_test、RFC 向量、差分、split、fuzz
 make lib           # C ABI 共享库 build/libanhttp2.so
-make capi-test     # C ABI ctypes 冒烟 + C11 冒烟
+make capi-test     # C ABI ctypes/C11 冒烟 + 双向连接驱动冒烟
 make bench         # 五套实现交替基准（需要开发期参考物）
 make bench-capi    # 同一消息集上的 C ABI 微基准
 ```
@@ -108,19 +108,21 @@ PROTOCOL_ERROR。
 
 ### C ABI（`include/anhttp2.h`、`src/capi.anl`）
 
-`make lib` 构建 `build/libanhttp2.so`，导出 88 个 `anhttp2_*` C 符号，供
+`make lib` 构建 `build/libanhttp2.so`，导出 115 个 `anhttp2_*` C 符号，供
 C/C++ 消费者（例如 libuvcpp 的 HTTP/2 层）使用：HPACK 编解码器句柄与结果访问器、
 动态表/头列表大小限制与大小更新、通过 `hpack_enc_encode_flags` 支持的
 never-indexed/敏感头与 without-index 标志；全部标准帧及未知帧的解析字段/
-settings/payload 访问器与帧构建器；接收侧连接状态机（`conn_new`/`conn_feed`
-产生 DATA、HEADERS、SETTINGS、PING、GOAWAY、PRIORITY、RST_STREAM、
-WINDOW_UPDATE、未知帧和流错误事件，以及流状态/窗口/本地流 id 辅助函数）。
+settings/payload 访问器与帧构建器；完整的双向连接驱动（`conn_new`/`conn_feed`
+接收事件，加上 `conn_start`/`submit_request`/`submit_response`/`submit_headers`/
+`submit_data` 的 HPACK HEADERS/CONTINUATION 与受流控 DATA 提交、SETTINGS/PING/
+WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY 提交、自动 ACK 与窗口更新策略、
+共享编解码器动态表协商、`conn_poll` 部分输出队列，以及设置/状态/错误访问器）。
 输出采用与 anhttp1/anjson 一致的调用方缓冲区语义（size query、
 `BUFFER_TOO_SMALL` 返回所需长度、可选结尾 NUL），`anhttp2_error_name` /
 `anhttp2_hpack_error_name` 提供错误名。句柄为单线程对象；AnLang 运行时全局
-分配无锁，多线程需外部加锁或每线程隔离运行时。`ldd` 只依赖 libc。接收侧
-API 尚无发送队列/发送侧流状态；所有权、错误码、完整符号表及 libuvcpp 集成
-缺口见 [docs/C_API.md](docs/C_API.md)。
+分配无锁，多线程需外部加锁或每线程隔离运行时。`ldd` 只依赖 libc。所有权、
+驱动策略、错误码、完整符号表及剩余 libuvcpp 集成缺口见
+[docs/C_API.md](docs/C_API.md)。
 
 ## 合规与测试
 
@@ -140,6 +142,14 @@ API 尚无发送队列/发送侧流状态；所有权、错误码、完整符号
   （89 项检查）：HPACK 向量/错误/表更新/标志、帧解析构建往返与错误路径、
   连接事件/split/前言/流/窗口行为、无效句柄与缓冲区语义；HPACK 和帧结果与
   现有 `build/anhttp2` CLI 路径交叉核对。
+- `tests/capi_driver_smoke.py`（ctypes，9,050 项检查）与
+  `tests/capi_c_driver_smoke.c`（C11，63 项检查）：内存内客户端↔服务端双向
+  驱动会话，覆盖 SETTINGS 协商与 ACK 计数、请求/响应/多流并发/trailers、
+  HEADERS+CONTINUATION 分片与任意切分输入、敏感头标志、流控阻塞/续发
+  （自动与显式 WINDOW_UPDATE）、SETTINGS 初始窗口调整、PING 自动/显式 ACK、
+  RST_STREAM/GOAWAY（含连接错误自动 GOAWAY）、部分 poll 重试、HPACK 动态表
+  大小同步以及错误/无效句柄路径；输出帧/块还用独立帧/HPACK 访问器核对。
+  使用 `make capi-driver-test`（也包含在 `make capi-test` 中）运行。
 - 白名单、RFC 引用与已知限制见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)；
   C ABI 细节见 [docs/C_API.md](docs/C_API.md)。
 

@@ -1,9 +1,11 @@
 # anhttp2 C ABI
 
 anhttp2 ships a C ABI shared library (`build/libanhttp2.so`) for C, C++ and
-other runtimes that need HTTP/2 framing, HPACK and the receive-side connection
-state machine without embedding the AnLang toolchain. The implementation lives
-in [`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 88
+other runtimes that need HTTP/2 framing, HPACK and a full sans-IO
+connection driver (receive-side events plus outgoing queue, HPACK encoder,
+stream/flow-control state and automatic ACKs) without embedding the AnLang
+toolchain. The implementation lives in
+[`src/capi.anl`](../src/capi.anl) (`(module anhttp2.capi)`) and exports 115
 plain C symbols with the `anhttp2_` prefix. Public declarations are in
 [`include/anhttp2.h`](../include/anhttp2.h) (`extern "C"` guards included).
 
@@ -18,7 +20,8 @@ depends only on `libc.so.6` (the AnLang runtime is linked statically).
 ```sh
 make lib          # anlangc build --shared src/capi.anl -> build/libanhttp2.so
 make capi-smoke   # ctypes smoke + CLI differential cross-check (requires build)
-make capi-test    # capi-smoke + C11 smoke (tests/capi_c_smoke.c)
+make capi-test    # capi-smoke + capi-driver-test + C11 smoke
+make capi-driver-test  # driver ctypes smoke + C11 driver smoke
 make bench-capi   # C ABI microbenchmark on tests/bench/messages.bin
 ```
 
@@ -129,7 +132,7 @@ still reports `9 + header_length` for a complete stream-error frame.
 
 ## Exported symbols
 
-All 88 exported symbols use the `anhttp2_` prefix:
+All 115 exported symbols use the `anhttp2_` prefix:
 
 ```text
 # HPACK and error names (21)
@@ -182,6 +185,22 @@ anhttp2_conn_free, anhttp2_conn_new
 anhttp2_conn_peer_window, anhttp2_conn_preface
 anhttp2_conn_set_local_settings, anhttp2_conn_stream_state
 anhttp2_conn_window_update_local
+
+# Bidirectional connection driver (27)
+anhttp2_conn_error_code, anhttp2_conn_get_auto
+anhttp2_conn_last_error, anhttp2_conn_local_setting
+anhttp2_conn_local_window, anhttp2_conn_outgoing_len
+anhttp2_conn_peer_setting, anhttp2_conn_poll
+anhttp2_conn_queue_preface, anhttp2_conn_set_auto
+anhttp2_conn_set_local_settings_ex, anhttp2_conn_settings_frames_acked
+anhttp2_conn_settings_frames_sent, anhttp2_conn_start
+anhttp2_conn_state_flags, anhttp2_conn_submit_data
+anhttp2_conn_submit_goaway, anhttp2_conn_submit_headers
+anhttp2_conn_submit_local_settings, anhttp2_conn_submit_ping
+anhttp2_conn_submit_priority, anhttp2_conn_submit_request
+anhttp2_conn_submit_response, anhttp2_conn_submit_rst_stream
+anhttp2_conn_submit_settings, anhttp2_conn_submit_settings_ack
+anhttp2_conn_submit_window_update
 ```
 ## HPACK
 
@@ -324,80 +343,252 @@ event index.
 
 Other connection helpers: `conn_event_*` invalid-index accessors return `0`;
 `conn_stream_state(conn, stream)` returns `ANHTTP2_ST_*` (`0..6`) or `-1` for an
-unknown/removed stream; `conn_peer_window(conn, stream)` returns the current
-peer send window (`i64`; connection window for stream 0; initial value is the
-configured initial window, updated by received WINDOW_UPDATE and SETTINGS);
+unknown/removed/closed stream; `conn_peer_window(conn, stream)` returns the
+current peer send window (`i64`; connection window for stream 0, initial 65535;
+stream send window starts at the peer's `SETTINGS_INITIAL_WINDOW_SIZE`, default
+65535; updated by received WINDOW_UPDATE and SETTINGS);
 `conn_begin_stream(conn)` opens a local stream id (client 1,3,5..., server
-2,4,6...) and returns `0` when the peer's MAX_CONCURRENT_STREAMS limit is
-reached or the connection is in error; `conn_window_update_local(conn, stream,
-increment)` accounts for a WINDOW_UPDATE this endpoint will send (`0` success,
-`-1` invalid stream/increment/overflow).
+2,4,6...) with local receive window from local `SETTINGS_INITIAL_WINDOW_SIZE`
+and returns `0` when the peer's MAX_CONCURRENT_STREAMS limit is reached, GOAWAY
+was exchanged, or the connection is in error; `conn_window_update_local(conn,
+stream, increment)` accounts for a WINDOW_UPDATE this endpoint will send (`0`
+success, `-1` invalid stream/increment/overflow).
 
-Limitations of the underlying state machine exposed here:
+## Bidirectional connection driver
 
-- Events are receive-side only. There is no automatic emission of SETTINGS ACK,
-  PING ACK, WINDOW_UPDATE, GOAWAY or RST_STREAM; the caller builds them with
-  the frame builders and feeds peer responses back.
-- There is no explicit `stream_close` event type: RST_STREAM and STREAM_ERROR
-  remove a stream, and remote END_STREAM transitions stream state to
-  half-closed(remote) (or removes a half-closed(local) stream). Poll
-  `conn_stream_state()` for the resulting state.
-- The connection's internal HPACK decoder table is independent of a C
-  `anhttp2_hpack_encoder`/`decoder` handle used for outgoing/incoming frames by
-  the caller. The caller is responsible for negotiating and applying local
-  header table limits (`conn_set_local_settings` updates the connection's
-  decoder list size; `set_table_size`/`set_max_table_size` on HPACK handles are
-  separate).
-- Received SETTINGS are reflected in connection limits/windows, but outgoing
-  encoder settings (when to emit table size updates or SETTINGS ACKs) are the
-  caller's responsibility.
-- No send-side stream state transitions: calling `conn_begin_stream` opens the
-  local stream, but sending HEADERS/DATA/END_STREAM through the frame builders
-  does not update the connection's local half; server response stream handling
-  and local stream closure are not available through `conn.anl`.
+The same `anhttp2_conn` handle now owns a complete sans-IO driver: shared HPACK
+encoder, ordered outgoing queue, per-stream pending HEADERS/DATA, local setting
+tracking, peer setting tracking, local/remote stream state, and automatic ACK /
+flow-control policy. Existing receive-only callers remain compatible; automatic
+output is queued and only becomes visible through `poll`/`outgoing_len`.
+Incoming `DATA`/`HEADERS`/`SETTINGS`/`PING`/`GOAWAY`/`RST_STREAM`/`WINDOW_UPDATE`
+events keep their existing semantics and `anhttp2_conn_feed()` return values.
+
+### Roles, settings, handshake and negotiation tracking
+
+- `anhttp2_conn_set_local_settings_ex(conn, header_table_size, enable_push,
+  max_concurrent_streams, initial_window_size, max_frame_size,
+  max_header_list_size)` configures all six local settings (RFC defaults:
+  `HEADER_TABLE_SIZE=4096`, `ENABLE_PUSH=1`, `MAX_CONCURRENT_STREAMS=2^32-1`,
+  `INITIAL_WINDOW_SIZE=65535`, `MAX_FRAME_SIZE=16384`,
+  `MAX_HEADER_LIST_SIZE=2^32-1`). It updates the connection limits and the
+  decoder's dynamic-table/list-size limits. The legacy
+  `anhttp2_conn_set_local_settings()` keeps working and preserves the current
+  local header-table and enable-push values.
+- `anhttp2_conn_local_setting(conn, id)` / `anhttp2_conn_peer_setting(conn, id)`
+  read current values for ids `1..6`, `8` (`ENABLE_CONNECT_PROTOCOL`) and `9`
+  (`NO_RFC7540_PRIORITIES`); unknown ids return `0`, invalid handles return
+  `0`. Peer values are stored when non-ACK SETTINGS are applied, including
+  `INITIAL_WINDOW_SIZE` adjustments to existing stream send windows and
+  `HEADER_TABLE_SIZE` updates to the lazy encoder.
+- `anhttp2_conn_start(conn)` is an idempotent convenience: client role queues
+  the 24-byte client connection preface followed by its local SETTINGS; server
+  role queues only local SETTINGS (server connection preface is just SETTINGS).
+  `anhttp2_conn_queue_preface(conn)` queues only the client preface (idempotent,
+  rejected on server). `anhttp2_conn_submit_local_settings(conn)` queues the
+  current six local values at any time. `anhttp2_conn_submit_settings(conn,
+  const anhttp2_setting *settings, count)` accepts explicit records (`id`,
+  `reserved`, `value`; `sizeof == 16`, offsets 0/4/8), validates RFC value
+  ranges, applies recognized local setting values (updating decoder/limits),
+  and splits frames to the peer's `MAX_FRAME_SIZE`.
+- `anhttp2_conn_settings_frames_sent()` counts queued non-ACK SETTINGS frames
+  (chunking included); `anhttp2_conn_settings_frames_acked()` counts received
+  ACK frames. `anhttp2_conn_state_flags()` returns `ANHTTP2_CONN_*` bits:
+  `STARTED`, `PREFACE_QUEUED`, `LOCAL_SETTINGS_SENT`,
+  `LOCAL_SETTINGS_ACKED` (sent > 0 and acked >= sent), `PEER_SETTINGS_RECEIVED`,
+  `GOAWAY_SENT`, `GOAWAY_RECEIVED`, `ERROR`.
+- `anhttp2_conn_set_auto(conn, flags)` / `anhttp2_conn_get_auto(conn)` control
+  `ANHTTP2_AUTO_SETTINGS_ACK` (1), `ANHTTP2_AUTO_PING_ACK` (2),
+  `ANHTTP2_AUTO_WINDOW_UPDATE` (4), `ANHTTP2_AUTO_GOAWAY` (8). The default is
+  all four (15); `0` makes all policy explicit. Automatic actions are evaluated
+  after each feed and only enqueue outgoing bytes:
+  - non-ACK SETTINGS queues an empty SETTINGS ACK when auto-settings is on and
+    the feed did not end in a connection error; explicit API:
+    `anhttp2_conn_submit_settings_ack()`;
+  - non-ACK PING queues a PING ACK with the same 64-bit opaque value; explicit
+    API: `anhttp2_conn_submit_ping(conn, opaque, ack=true)`;
+  - receive DATA replenishment (below) queues WINDOW_UPDATE; explicit API:
+    `anhttp2_conn_submit_window_update(conn, stream, increment)`;
+  - a connection error queues GOAWAY with the last processed peer stream id,
+    the error code and empty debug data via `anhttp2_conn_submit_goaway(conn,
+    last_stream_id, error_code, debug, debug_len)`; explicit calls mark
+    `GOAWAY_SENT` and refuse later new local streams. There is no automatic
+    RST_STREAM on `STREAM_ERROR` events; the caller observes events and submits
+    `anhttp2_conn_submit_rst_stream(conn, stream_id, error_code)`.
+- `anhttp2_conn_error_code(conn)` returns the sticky connection error code
+  (`0` none, `1..13`, `-1` invalid handle) and `anhttp2_conn_last_error(conn)`
+  returns the last local driver error (negative return code, `0` none).
+
+### Request/response/trailer headers and DATA
+
+- Header input reuses `anhttp2_header` records (`const uint8_t *name`/`len`,
+  `value`/`len`, `flags`, `sizeof == 40`). `count == 0` is allowed (an empty
+  header block still emits any pending HPACK table-size update). `flags` bits
+  0/1 are `ANHTTP2_HEADER_NEVER_INDEX` (sensitive, HPACK `0001`) and
+  `ANHTTP2_HEADER_NO_INDEX` (`0000`); other bits are rejected.
+- Send-side validation is deliberately basic syntax/ordering: non-empty
+  lowercase field names with `tchar` characters (optional leading `:` for
+  pseudo headers), pseudo headers before regular fields, field values without
+  CR/LF/NUL or other C0/DEL controls (HTAB/SP/VCHAR/obs-text allowed), valid
+  flags, and header-list size `name + value + 32` per field bounded by the
+  peer's `MAX_HEADER_LIST_SIZE` (exceeding returns `-100 - ENHANCE_YOUR_CALM`
+  = `-111`). Required pseudo headers, content-length consistency and other HTTP
+  semantics are still validated by the receiver (and inherited gaps below).
+- `anhttp2_conn_submit_request(conn, headers, count, end_stream,
+  stream_id_out)` is client-only; it allocates the next odd local stream id,
+  enforces peer `MAX_CONCURRENT_STREAMS`/GOAWAY/connection error (returning
+  `-100 - REFUSED_STREAM` = `-107`), encodes one HPACK block in call order with
+  the connection's shared encoder, splits it into HEADERS + CONTINUATION frames
+  according to the peer's `MAX_FRAME_SIZE`, and returns the stream id through
+  `stream_id_out` (optional).
+- `anhttp2_conn_submit_response(conn, stream_id, headers, count, end_stream)` is
+  server-only and requires an existing peer-initiated stream in `open` or
+  `half-closed(remote)`. `anhttp2_conn_submit_headers(conn, stream_id, headers,
+  count, end_stream)` works on any active stream whose local half is still open
+  (for example trailers with `end_stream=true`, or a request on a stream opened
+  by `anhttp2_conn_begin_stream`); `stream_id == 0` is rejected for the generic
+  call. HEADERS carries `END_STREAM` when requested and `END_HEADERS` on the
+  last frame; continuation frames are emitted atomically in order.
+- `anhttp2_conn_submit_data(conn, stream_id, data, len, end_stream)` copies the
+  input bytes immediately (caller buffer may be freed on return) and returns
+  the accepted byte count (`>= 0`, `0` for a zero-length DATA frame) or a
+  negative error. DATA is framed in chunks no larger than the peer's
+  `MAX_FRAME_SIZE` and only as peer connection and stream send windows allow.
+  Windows are deducted when a frame is serialized, not at submission; blocked
+  bytes remain in the ordered pending queue and are resumed automatically after
+  a received WINDOW_UPDATE or SETTINGS change and the next feed/flush. The final
+  frame carries `END_STREAM`; local half-closed/closed transitions happen when
+  that frame is queued to the output (zero-length DATA with `end_stream=true` is
+  a valid empty final frame). A stream with queued/pending END_STREAM rejects
+  further data/header submission with `-100 - STREAM_CLOSED` (`-105`).
+- Trailer HEADERS wait behind earlier DATA on the same stream in the pending
+  queue. Control frames (`SETTINGS`, `PING`, `GOAWAY`, `WINDOW_UPDATE`,
+  `RST_STREAM`, `PRIORITY`, SETTINGS ACK) are not flow-controlled and may pass
+  blocked DATA while preserving submission order among themselves.
+- `anhttp2_conn_submit_rst_stream(conn, stream_id, error_code)` queues
+  RST_STREAM, purges pending HEADERS/DATA for that stream, and removes the
+  stream. `anhttp2_conn_submit_priority(conn, stream_id, exclusive, dependency,
+  weight)` queues a PRIORITY frame (frame only; no scheduling). RST_STREAM is
+  required on an existing active stream (unknown/closed streams return an
+  error). `anhttp2_conn_submit_goaway()` encodes debug data into the frame
+  (respecting peer `MAX_FRAME_SIZE`, oversized returns `-106`).
+- Closed/reset streams are removed from the existing stream table as before;
+  `anhttp2_conn_stream_state()`/reporting returns `-1` for them, while active
+  states expose `open` (3), `half-closed(local)` (4), `half-closed(remote)`
+  (5), etc. Remote END_STREAM and content-length validation keep the existing
+  receive-side behaviour.
+
+### HPACK table synchronization
+
+The connection's lazy encoder is created from the current peer
+`SETTINGS_HEADER_TABLE_SIZE` (default 4096); if that differs from 4096 the first
+block emits the required dynamic table size update. Later peer
+`HEADER_TABLE_SIZE` settings call the encoder's scheduled size update path, so
+the update is emitted at the start of the next header block. Local
+`HEADER_TABLE_SIZE` configures the connection decoder's accepted maximum
+(`hpack_dec_set_max_table_size`), and local `MAX_HEADER_LIST_SIZE` configures
+the decoder list limit. Encoded blocks are produced synchronously in submission
+order, so decoder state stays sequential across CONTINUATION frames, queued
+DATA and trailers. Received peer `HEADER_TABLE_SIZE` no longer shrinks the
+decoder limit (it limits our encoder); existing decoder/list limit behavior for
+local settings is unchanged.
+
+### Flow control and WINDOW_UPDATE policy
+
+- Receive windows: the connection receive window starts at 65535 and stream
+  receive windows at the local `SETTINGS_INITIAL_WINDOW_SIZE`; send windows:
+  connection 65535, stream at the peer's `SETTINGS_INITIAL_WINDOW_SIZE`.
+  Received peer `SETTINGS_INITIAL_WINDOW_SIZE` adjusts existing stream send
+  windows by the delta (including negative windows, matching the existing
+  state machine). Local `SETTINGS_INITIAL_WINDOW_SIZE` submissions adjust
+  existing stream receive windows by the delta and reject values that would
+  underflow/overflow (`-103` FLOW_CONTROL_ERROR).
+- `anhttp2_conn_local_window(conn, stream)` reads the local receive window
+  (`stream 0` connection, `-1` unknown/invalid).
+- With `AUTO_WINDOW_UPDATE` (default on), after a successful feed each DATA
+  event whose stream window is at or below half of local
+  `SETTINGS_INITIAL_WINDOW_SIZE` (and whose event lacks `END_STREAM`) queues a
+  stream WINDOW_UPDATE restoring the stream window to the target; the
+  connection window does the same against its 65535 initial target when at or
+  below half. Each queued WINDOW_UPDATE is accounted locally through
+  `conn_window_update_local`. With auto disabled, the caller must call
+  `anhttp2_conn_submit_window_update()`, which validates increment/stream,
+  envelopes the frame and performs the same local receive-window accounting.
+- Flow-control charging follows the existing `conn.anl` semantics: the full
+  DATA frame payload length parsed by the state machine (including padding and
+  pad-length fields, per RFC 9113 §6.9.1) is charged to connection and stream
+  receive windows; event `event_data` lengths still exclude padding. Outgoing
+  DATA never adds padding. PRIORITY/SETTINGS/PING/GOAWAY and header frames are
+  not flow-controlled.
+
+### Outgoing queue and polling
+
+- `anhttp2_conn_outgoing_len(conn)` and `anhttp2_conn_poll(conn, out, cap,
+  out_len)` drain queued bytes in wire order. Both first run the pending
+  serializer/flush so unblocked DATA is visible.
+- `poll` follows the buffer rules with partial-drain semantics: `out_len` must
+  be non-NULL; `out == NULL && cap > 0` returns `INVALID_ARGUMENT`;
+  `out == NULL && cap == 0` is a size query (`*out_len = pending`, returning
+  `BUFFER_TOO_SMALL` when pending > 0, `OK` with `0` when empty);
+  `out != NULL && cap == 0` returns `OK` with `*out_len = 0` and consumes
+  nothing; `out != NULL && cap > 0` copies `min(cap, pending)` bytes, advances
+  the queue by that amount, sets `*out_len` to bytes copied and returns `OK`.
+  Partial polls never lose data and no NUL terminator is appended. Spaces for
+  blocked DATA are not included in `outgoing_len` until a window permits
+  serialization.
+- Every input span (headers, DATA, debug, settings) is copied before the call
+  returns; output queue storage is owned by the connection and freed by
+  `anhttp2_conn_free()`.
 
 ## Thread safety and integration notes (libuvcpp / HttpArena)
 
-The C ABI is prepared for replacing nghttp2 on the HTTP/2 framing/HPACK layer
-in a C++ consumer, but this task only adds the ABI and tests; it does not change
-libuvcpp/HttpArena. Covered pieces: HPACK encode/decode with table size updates
-and sensitive/never-index flags; parse/build for all standard and unknown
-frames; receive-side connection/stream state machine with SETTINGS,
-CONTINUATION, GOAWAY, PING, RST_STREAM, WINDOW_UPDATE, flow control and HTTP
-semantic validation; header/data/settings/ping/goaway/stream-error events;
-caller-buffer copy semantics and error names.
+The C ABI now covers the send-side pieces needed by a sans-IO C++ HTTP/2
+adapter: HPACK encode/decode with table size updates and sensitive/never-index
+flags; parse/build for all standard and unknown frames; bidirectional
+connection driver with request/response/trailer headers, HEADERS/CONTINUATION
+splitting, flow-controlled DATA queueing, SETTINGS/PING/WINDOW_UPDATE/RST_STREAM/
+GOAWAY/PRIORITY submission, automatic SETTINGS/PING ACKs and WINDOW_UPDATE
+replenishment, partial-drain polling, shared encoder/decoder table negotiation,
+event/error/state accessors, caller-buffer copy semantics and error names. This
+repository does not modify libuvcpp/HttpArena.
 
-Known gaps to close in a later libuvcpp integration:
+Thread safety: each connection/HPACK/frame handle is single-threaded. The
+AnLang runtime keeps process-global allocation state without a lock; callers
+must serialize all calls on a handle and either serialize all handles in a
+process or isolate runtimes per thread (for example `dlopen` separate copies or
+`dlmopen(LM_ID_NEWLM, ...)`). Input/output buffers are never retained beyond
+the call; event payloads remain resolvable until the next feed or free as
+before.
 
-1. **No outgoing byte queue/poll API.** There is no send-side state machine or
-   automatic write buffer. A C++ layer must serialize frames itself (frame
-   builders + `conn_preface`) and maintain its own send-side stream/flow-control
-   state. Automatic SETTINGS/PING ACKs, WINDOW_UPDATE replenishment, GOAWAY and
-   RST_STREAM submission, and request/response submission helpers are not
-   exported.
-2. **Receive-only connection state.** `conn.anl` does not track local
-   END_STREAM transitions or server response stream state; `conn_begin_stream`
-   only allocates a local stream id and local window bookkeeping. Request and
-   response lifecycle helpers (nghttp2-style `submit_request`,
-   `submit_response`, stream user-data callbacks) would need a new state or
-   send module.
-3. **Shared HPACK/connection state.** Connection events decode using the
-   connection's internal decoder; outgoing headers must use a separate C
-   encoder handle and the caller must synchronize negotiated
-   `SETTINGS_HEADER_TABLE_SIZE` and `MAX_HEADER_LIST_SIZE`. There is no single
-   session handle exposing both encoder and decoder state.
-4. **No stream-close event and no error-reset API.** Stream closure is observed
-   via stream state / RST_STREAM / STREAM_ERROR events; there is no per-stream
-   close callback or explicit local reset/goaway request API.
-5. **Copy and allocation overhead.** Every parse/decode/feed copies inputs and
-   allocates result carriers; header accessors copy names/values into caller
-   buffers. The C ABI microbenchmark (`docs/BENCHMARKS.md`) quantifies this
-   against the zero-copy AnLang API. A zero-copy ABI would need explicit input
-   pinning/lifetime or caller-owned work buffers.
-6. **HTTP/2 features inherited from `conn.anl`** (see
-   [COMPLIANCE.md](COMPLIANCE.md)): no RFC 9218 PRIORITY header handling,
-   informational 1xx response sequencing, cookie splitting/coalescing, or
-   `:protocol` setting validation against the received SETTINGS value.
+Remaining gaps and unsupported items:
+
+1. **No server push submission.** Receiving `PUSH_PROMISE` events is supported,
+   but there is no `submit_push_promise`/reserved-local send path, and
+   `SETTINGS_ENABLE_PUSH` is tracked/validated rather than enforcing push
+   refusal beyond the existing receive-side rules.
+2. **No priority scheduling / RFC 9218.** `submit_priority` emits a PRIORITY
+   frame; queued DATA is drained FIFO per stream/control order without
+   dependency weights or RFC 9218 PRIORITY headers.
+3. **Send-side HTTP semantics are intentionally partial.** Syntax, flags,
+   order and header-list size are checked; required pseudo headers,
+   content-length matching, 1xx informational response sequencing, cookie
+   splitting/coalescing and `:protocol` validation against SETTINGS remain
+   inherited validation/receiver concerns (`COMPLIANCE.md`).
+4. **No explicit `stream_close` event or user-data callbacks.** Stream closure
+   is observed via stream state (`-1`/removed), RST_STREAM, GOAWAY and
+   STREAM_ERROR events; there is no per-stream close callback. No automatic
+   RST_STREAM is sent for received stream errors.
+5. **No SETTINGS timeout or implicit RTT accounting.** SETTINGS ACKs are
+   queued/observed but not timed; connection error GOAWAY debug data is empty
+   unless submitted explicitly.
+6. **Blocked queue visibility is coarse.** Callers see `outgoing_len`,
+   per-stream `peer_window()` and normal WINDOW_UPDATE/SETTINGS events; there is
+   no separate blocked-event callback.
+7. **Copy and allocation overhead.** Feed, header encode and poll copy through
+   caller buffers/private queues; the existing C ABI microbenchmark
+   (`docs/BENCHMARKS.md`) quantifies parse/decode/encode overhead. A
+   driver-specific microbenchmark was not added (optional); the driver smoke
+   tests are functional/compliance tests, not HttpArena results.
 
 ## Microbenchmark
 

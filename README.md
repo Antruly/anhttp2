@@ -44,7 +44,7 @@ make check
 make build
 make test          # logic_test, RFC vectors, diff, split, fuzz
 make lib           # C ABI shared library build/libanhttp2.so
-make capi-test     # C ABI ctypes smoke + C11 smoke
+make capi-test     # C ABI ctypes/C11 smoke + bidirectional driver smoke
 make bench         # five-column alternating benchmark (needs dev references)
 make bench-capi    # C ABI microbenchmark on the same message bundle
 ```
@@ -143,22 +143,24 @@ connection `COMPRESSION_ERROR`, semantic errors are stream `PROTOCOL_ERROR`.
 
 ### C ABI (`include/anhttp2.h`, `src/capi.anl`)
 
-`make lib` builds `build/libanhttp2.so` exporting 88 `anhttp2_*` C symbols for
+`make lib` builds `build/libanhttp2.so` exporting 115 `anhttp2_*` C symbols for
 C/C++ consumers (for example a libuvcpp HTTP/2 layer): HPACK decoder/encoder
 handles with result accessors and table size updates, a per-header flags
 variant `hpack_enc_encode_flags` for never-indexed/sensitive and without-index
 headers, frame parsing with field/settings/payload accessors and builders for
-all standard frames plus unknown frames, and the receive-side connection state
-machine (`conn_new`/`conn_feed` events for DATA, HEADERS, SETTINGS, PING,
-GOAWAY, PRIORITY, RST_STREAM, WINDOW_UPDATE, unknown and stream errors, plus
-stream state/window/local-stream helpers). Outputs use the anhttp1/anjson
+all standard frames plus unknown frames, and a bidirectional connection driver
+(`conn_new`/`conn_feed` events plus `conn_start`/`submit_request`/
+`submit_response`/`submit_headers`/`submit_data` for HPACK-encoded
+HEADERS/CONTINUATION and flow-controlled DATA, SETTINGS/PING/WINDOW_UPDATE/
+RST_STREAM/GOAWAY/PRIORITY submission, automatic ACKs and WINDOW_UPDATE policy,
+shared encoder/decoder table synchronization, partial-drain `conn_poll` output
+and setting/state/error accessors). Outputs use the anhttp1/anjson
 caller-buffer contract (size query, `BUFFER_TOO_SMALL` + required length,
 optional NUL), and `anhttp2_error_name`/`anhttp2_hpack_error_name` name codes.
 Handles are single-threaded; the AnLang runtime has unlocked global allocation
 state, so isolate runtimes per thread or lock externally. `ldd` depends only on
-libc. The receive-side API has no outgoing byte queue or send-side stream state;
-see [docs/C_API.md](docs/C_API.md) for ownership, error codes, the full symbol
-list and libuvcpp integration gaps.
+libc. See [docs/C_API.md](docs/C_API.md) for ownership, driver policy, error
+codes, the full symbol list and remaining libuvcpp integration gaps.
 
 ## Compliance and testing
 
@@ -182,6 +184,16 @@ list and libuvcpp integration gaps.
   roundtrips and error paths, connection events/split/preface/stream/window
   behaviour, invalid handles and buffer semantics; HPACK and frame results are
   cross-checked against the existing `build/anhttp2` CLI paths.
+- `tests/capi_driver_smoke.py` (ctypes, 9,050 checks) and
+  `tests/capi_c_driver_smoke.c` (C11, 63 checks): in-memory client <-> server
+  driver sessions covering SETTINGS negotiation and ACK accounting, request/
+  response/multi-stream/trailer flows, HEADERS+CONTINUATION splitting and split
+  feeds, sensitive header flags, flow-control blocking/resume with automatic
+  and explicit WINDOW_UPDATE, SETTINGS initial-window adjustment, PING auto/
+  explicit ACK, RST_STREAM/GOAWAY (including auto GOAWAY on connection error),
+  partial poll retries, HPACK table-size sync and error/invalid-handle paths;
+  emitted frames/blocks are also checked with the standalone frame/HPACK APIs.
+  Run with `make capi-driver-test` (also part of `make capi-test`).
 - See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for the whitelist, RFC citations
   and known limitations; C ABI details are in [docs/C_API.md](docs/C_API.md).
 

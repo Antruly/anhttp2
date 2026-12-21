@@ -56,6 +56,21 @@ Entries are generated from conventional commit subjects.
   `make capi-smoke` / `make capi-test`, and `make bench-capi`
   (`tests/bench/bench_capi.c` + `bench_capi.py`, ns/op and Callgrind Ir/op on
   the existing message bundle; C ABI microbenchmark, not an HttpArena result).
+- Bidirectional connection driver C ABI (27 new `anhttp2_conn_*` symbols,
+  115 total): local/peer SETTINGS configuration and negotiation tracking,
+  client/server preface start, shared lazy HPACK encoder/decoder table-size
+  sync, `submit_request`/`submit_response`/`submit_headers` with HPACK
+  HEADERS+CONTINUATION splitting and sensitive flags, flow-controlled
+  `submit_data` queue/chunk/resume semantics, SETTINGS/PING/WINDOW_UPDATE/
+  RST_STREAM/GOAWAY/PRIORITY submission, automatic ACKs and WINDOW_UPDATE
+  replenishment (configurable via `set_auto`), partial-drain
+  `poll`/`outgoing_len` byte queue, local receive-window/state/error accessors
+  and local/remote stream half-close handling. `make capi-driver-test` runs
+  `tests/capi_driver_smoke.py` (ctypes, 9,050 checks) and
+  `tests/capi_c_driver_smoke.c` (C11, 63 checks); also part of `make capi-test`.
+  `docs/C_API.md` documents driver ownership, automatic policy, flow control,
+  stream state and remaining gaps; no driver microbenchmark was added (C ABI
+  microbenchmark remains the existing `make bench-capi`).
 - Documentation: `docs/C_API.md` (API, ownership, framing, thread safety and
   libuvcpp/HttpArena integration gaps) and C ABI benchmark results in
   `docs/BENCHMARKS.md`.
@@ -147,3 +162,15 @@ Entries are generated from conventional commit subjects.
 - Connection fast-path HTTP validation now rejects control bytes in header
   values (the block-level control-byte scan result was previously unused),
   matching nghttp2; added a regression test.
+- HPACK prefix-integer writing (`hp_enc_int_append_at`) now preserves bytes
+  beyond the written prefix instead of zeroing them with an 8-byte store; long
+  Huffman string literals (encoded length >= 127) no longer had their first
+  payload bytes clobbered by the length prefix. Covered by the driver large
+  header/value round-trip tests.
+- Server-side trailer HEADERS on an existing request stream are validated with
+  the trailer validator rather than the request validator, fixing spurious
+  stream PROTOCOL_ERRORs for valid request trailers.
+- Locally initiated streams start with the local `SETTINGS_INITIAL_WINDOW_SIZE`
+  as their receive window (send window still uses the peer setting), and the
+  connection receive window keeps the RFC initial 65535 independently of the
+  stream initial-window setting.
