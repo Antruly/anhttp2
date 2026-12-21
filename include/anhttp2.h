@@ -78,6 +78,134 @@ typedef enum anhttp2_hpack_err {
     ANHTTP2_HPACK_ERR_SEMANTICS = 7
 } anhttp2_hpack_err;
 
+/* Frame parse status, role and HTTP/2 frame types (RFC 9113). */
+typedef enum anhttp2_fv_status {
+    ANHTTP2_FV_INCOMPLETE = 0,
+    ANHTTP2_FV_FRAME = 1,
+    ANHTTP2_FV_CONN_ERROR = 2,
+    ANHTTP2_FV_STREAM_ERROR = 3
+} anhttp2_fv_status;
+
+typedef enum anhttp2_role {
+    ANHTTP2_ROLE_CLIENT = 0,
+    ANHTTP2_ROLE_SERVER = 1
+} anhttp2_role;
+
+/*
+ * Frame parsing.
+ *
+ * anhttp2_frame_parse(data, len, max_frame_size, role) copies the input and
+ * parses at most one frame from data[0..len). It returns a result handle > 0
+ * or 0 for invalid arguments/allocation failure. Incomplete input, frame
+ * errors and stream errors are normal results:
+ *   status 0 (INCOMPLETE)     need = total bytes required from the start
+ *   status 1 (FRAME)          complete frame; consumed = 9 + length
+ *   status 2 (CONN_ERROR)     error_code is an HTTP/2 connection error
+ *   status 3 (STREAM_ERROR)   error_stream/error_code describe the stream error
+ * payload/data spans and settings entries are copied by their accessors and
+ * remain valid until anhttp2_frame_result_free().
+ */
+anhttp2_frame_result anhttp2_frame_parse(const uint8_t *data, size_t len,
+                                         uint64_t max_frame_size,
+                                         uint64_t role);
+void anhttp2_frame_result_free(anhttp2_frame_result result);
+int64_t anhttp2_frame_status(anhttp2_frame_result result);
+uint64_t anhttp2_frame_need(anhttp2_frame_result result);
+uint64_t anhttp2_frame_error_code(anhttp2_frame_result result);
+uint64_t anhttp2_frame_error_stream(anhttp2_frame_result result);
+uint64_t anhttp2_frame_type(anhttp2_frame_result result);
+uint64_t anhttp2_frame_flags(anhttp2_frame_result result);
+uint64_t anhttp2_frame_stream_id(anhttp2_frame_result result);
+uint64_t anhttp2_frame_length(anhttp2_frame_result result);
+uint64_t anhttp2_frame_consumed(anhttp2_frame_result result);
+uint64_t anhttp2_frame_payload_off(anhttp2_frame_result result);
+uint64_t anhttp2_frame_payload_len(anhttp2_frame_result result);
+uint64_t anhttp2_frame_data_off(anhttp2_frame_result result);
+uint64_t anhttp2_frame_data_len(anhttp2_frame_result result);
+uint64_t anhttp2_frame_pad_len(anhttp2_frame_result result);
+uint64_t anhttp2_frame_has_priority(anhttp2_frame_result result);
+uint64_t anhttp2_frame_exclusive(anhttp2_frame_result result);
+uint64_t anhttp2_frame_dependency(anhttp2_frame_result result);
+uint64_t anhttp2_frame_weight(anhttp2_frame_result result);
+uint64_t anhttp2_frame_rst_code(anhttp2_frame_result result);
+uint64_t anhttp2_frame_last_stream(anhttp2_frame_result result);
+uint64_t anhttp2_frame_promised_stream(anhttp2_frame_result result);
+uint64_t anhttp2_frame_ping_opaque(anhttp2_frame_result result);
+uint64_t anhttp2_frame_setting_count(anhttp2_frame_result result);
+uint64_t anhttp2_frame_setting_id(anhttp2_frame_result result, size_t idx);
+uint64_t anhttp2_frame_setting_value(anhttp2_frame_result result, size_t idx);
+int64_t anhttp2_frame_payload(anhttp2_frame_result result, uint8_t *out,
+                              size_t cap, size_t *out_len);
+int64_t anhttp2_frame_data(anhttp2_frame_result result, uint8_t *out,
+                           size_t cap, size_t *out_len);
+
+/*
+ * Frame builders. All copy into a caller buffer using the buffer semantics
+ * above. On serializer failure they return -100 - http2_error_code (for
+ * example -101 PROTOCOL_ERROR, -106 FRAME_SIZE_ERROR).
+ */
+int64_t anhttp2_frame_header_build(uint64_t length, uint64_t type,
+                                   uint64_t flags, uint64_t stream_id,
+                                   uint8_t *out, size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build(uint64_t type, uint64_t flags,
+                            uint64_t stream_id, const uint8_t *payload,
+                            size_t payload_len, uint8_t *out, size_t cap,
+                            size_t *out_len);
+int64_t anhttp2_frame_build_data(uint64_t stream_id, bool end_stream,
+                                 bool padded, uint64_t pad_len,
+                                 const uint8_t *data, size_t data_len,
+                                 uint64_t max_frame_size, uint8_t *out,
+                                 size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_headers(uint64_t stream_id, bool end_stream,
+                                    bool end_headers, bool padded,
+                                    uint64_t pad_len, bool has_priority,
+                                    bool exclusive, uint64_t dependency,
+                                    uint64_t weight, const uint8_t *fragment,
+                                    size_t fragment_len,
+                                    uint64_t max_frame_size, uint8_t *out,
+                                    size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_priority(uint64_t stream_id, bool exclusive,
+                                     uint64_t dependency, uint64_t weight,
+                                     uint8_t *out, size_t cap,
+                                     size_t *out_len);
+int64_t anhttp2_frame_build_rst_stream(uint64_t stream_id,
+                                       uint64_t error_code, uint8_t *out,
+                                       size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_settings(bool ack, const uint8_t *params,
+                                     size_t params_len, uint64_t max_frame_size,
+                                     uint64_t role, uint8_t *out, size_t cap,
+                                     size_t *out_len);
+int64_t anhttp2_frame_build_push_promise(uint64_t stream_id, bool end_headers,
+                                         bool padded, uint64_t pad_len,
+                                         uint64_t promised,
+                                         const uint8_t *fragment,
+                                         size_t fragment_len,
+                                         uint64_t max_frame_size,
+                                         uint8_t *out, size_t cap,
+                                         size_t *out_len);
+int64_t anhttp2_frame_build_ping(bool ack, uint64_t opaque, uint8_t *out,
+                                 size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_goaway(uint64_t last_stream_id,
+                                   uint64_t error_code, const uint8_t *debug,
+                                   size_t debug_len, uint64_t max_frame_size,
+                                   uint8_t *out, size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_window_update(uint64_t stream_id,
+                                          uint64_t increment, uint8_t *out,
+                                          size_t cap, size_t *out_len);
+int64_t anhttp2_frame_build_continuation(uint64_t stream_id,
+                                         bool end_headers,
+                                         const uint8_t *fragment,
+                                         size_t fragment_len,
+                                         uint64_t max_frame_size,
+                                         uint8_t *out, size_t cap,
+                                         size_t *out_len);
+int64_t anhttp2_frame_build_unknown(uint64_t type, uint64_t flags,
+                                    uint64_t stream_id,
+                                    const uint8_t *payload,
+                                    size_t payload_len,
+                                    uint64_t max_frame_size, uint8_t *out,
+                                    size_t cap, size_t *out_len);
+
 /*
  * HPACK decoder/encoder.
  *

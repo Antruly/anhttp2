@@ -100,6 +100,181 @@ class Capi:
         self.error_name = bind("anhttp2_error_name", i64,
                                [i64, u8p, c_sz, szp])
 
+        # frame parse
+        self.frame_parse = bind("anhttp2_frame_parse", i64,
+                                [u8p, c_sz, u64, u64])
+        self.frame_result_free = bind("anhttp2_frame_result_free", None, [i64])
+        self.frame_status = bind("anhttp2_frame_status", i64, [i64])
+        self.frame_need = bind("anhttp2_frame_need", u64, [i64])
+        self.frame_error_code = bind("anhttp2_frame_error_code", u64, [i64])
+        self.frame_error_stream = bind("anhttp2_frame_error_stream", u64, [i64])
+        for name in ("type", "flags", "stream_id", "length", "consumed",
+                     "payload_off", "payload_len", "data_off", "data_len",
+                     "pad_len", "has_priority", "exclusive", "dependency",
+                     "weight", "rst_code", "last_stream", "promised_stream",
+                     "ping_opaque", "setting_count"):
+            setattr(self, "frame_" + name,
+                    bind("anhttp2_frame_" + name, u64, [i64]))
+        self.frame_setting_id = bind("anhttp2_frame_setting_id", u64, [i64, c_sz])
+        self.frame_setting_value = bind("anhttp2_frame_setting_value", u64,
+                                        [i64, c_sz])
+        self.frame_payload = bind("anhttp2_frame_payload", i64,
+                                  [i64, u8p, c_sz, szp])
+        self.frame_data = bind("anhttp2_frame_data", i64,
+                               [i64, u8p, c_sz, szp])
+
+        # frame builders
+        self.frame_header_build = bind(
+            "anhttp2_frame_header_build", i64,
+            [u64, u64, u64, u64, u8p, c_sz, szp])
+        self.frame_build = bind(
+            "anhttp2_frame_build", i64,
+            [u64, u64, u64, u8p, c_sz, u8p, c_sz, szp])
+        self.frame_build_data = bind(
+            "anhttp2_frame_build_data", i64,
+            [u64, c_bool, c_bool, u64, u8p, c_sz, u64, u8p, c_sz, szp])
+        self.frame_build_headers = bind(
+            "anhttp2_frame_build_headers", i64,
+            [u64, c_bool, c_bool, c_bool, u64, c_bool, c_bool, u64, u64,
+             u8p, c_sz, u64, u8p, c_sz, szp])
+        self.frame_build_priority = bind(
+            "anhttp2_frame_build_priority", i64,
+            [u64, c_bool, u64, u64, u8p, c_sz, szp])
+        self.frame_build_rst_stream = bind(
+            "anhttp2_frame_build_rst_stream", i64,
+            [u64, u64, u8p, c_sz, szp])
+        self.frame_build_settings = bind(
+            "anhttp2_frame_build_settings", i64,
+            [c_bool, u8p, c_sz, u64, u64, u8p, c_sz, szp])
+        self.frame_build_push_promise = bind(
+            "anhttp2_frame_build_push_promise", i64,
+            [u64, c_bool, c_bool, u64, u64, u8p, c_sz, u64, u8p, c_sz, szp])
+        self.frame_build_ping = bind(
+            "anhttp2_frame_build_ping", i64,
+            [c_bool, u64, u8p, c_sz, szp])
+        self.frame_build_goaway = bind(
+            "anhttp2_frame_build_goaway", i64,
+            [u64, u64, u8p, c_sz, u64, u8p, c_sz, szp])
+        self.frame_build_window_update = bind(
+            "anhttp2_frame_build_window_update", i64,
+            [u64, u64, u8p, c_sz, szp])
+        self.frame_build_continuation = bind(
+            "anhttp2_frame_build_continuation", i64,
+            [u64, c_bool, u8p, c_sz, u64, u8p, c_sz, szp])
+        self.frame_build_unknown = bind(
+            "anhttp2_frame_build_unknown", i64,
+            [u64, u64, u64, u8p, c_sz, u64, u8p, c_sz, szp])
+
+    # -- frame helpers ----------------------------------------------
+
+    def frame_parse_one(self, data, max_frame_size=16384, role=1):
+        p, n, keep = self.ptr(data)
+        r = self.frame_parse(p, n, max_frame_size, role)
+        if r <= 0:
+            raise AssertionError(f"frame_parse returned {r}")
+        d = {
+            "status": self.frame_status(r),
+            "need": self.frame_need(r),
+            "err_code": self.frame_error_code(r),
+            "err_stream": self.frame_error_stream(r),
+            "frame_type": self.frame_type(r),
+            "flags": self.frame_flags(r),
+            "stream": self.frame_stream_id(r),
+            "length": self.frame_length(r),
+            "consumed": self.frame_consumed(r),
+            "payload_off": self.frame_payload_off(r),
+            "payload_len": self.frame_payload_len(r),
+            "data_off": self.frame_data_off(r),
+            "data_len": self.frame_data_len(r),
+            "pad_len": self.frame_pad_len(r),
+            "has_priority": self.frame_has_priority(r),
+            "exclusive": self.frame_exclusive(r),
+            "dependency": self.frame_dependency(r),
+            "weight": self.frame_weight(r),
+            "code": self.frame_rst_code(r),
+            "last_stream": self.frame_last_stream(r),
+            "promised": self.frame_promised_stream(r),
+            "opaque": self.frame_ping_opaque(r),
+            "setting_count": self.frame_setting_count(r),
+        }
+        # payload/data copy accessors
+        for kind, offk, lenk in (("payload", "payload_off", "payload_len"),
+                                 ("data", "data_off", "data_len")):
+            fn = getattr(self.lib, "anhttp2_frame_" + kind)
+            rc, _, need = self._copy(fn, [r], 0, "size")
+            if need == 0:
+                check(rc == OK, f"frame {kind} empty size query")
+                d[kind] = b""
+            else:
+                check(rc == TOO_SMALL, f"frame {kind} size query")
+                buf = ctypes.create_string_buffer(b"\xAA" * (need + 2))
+                n = c_sz(0)
+                rc = fn(r, ctypes.cast(buf, u8p), need + 1, ctypes.byref(n))
+                check(rc == OK and n.value == need, f"frame {kind} copy")
+                check(buf.raw[need] == 0, f"frame {kind} NUL")
+                d[kind] = buf.raw[:need]
+        st = d["status"]
+        if st in (0, 1, 3):
+            raw = bytes(data)
+            check(d["payload_off"] + d["payload_len"] <= len(raw),
+                  "payload span in input")
+            check(d["payload"] ==
+                  raw[d["payload_off"]:d["payload_off"] + d["payload_len"]],
+                  "payload copy matches input")
+            if st == 1:
+                check(d["data"] == raw[d["data_off"]:d["data_off"] + d["data_len"]],
+                      "data copy matches input")
+            if d["setting_count"]:
+                for i in range(d["setting_count"]):
+                    p = d["payload_off"] + i * 6
+                    sid = struct.unpack(">H", raw[p:p + 2])[0]
+                    val = struct.unpack(">I", raw[p + 2:p + 6])[0]
+                    check(self.frame_setting_id(r, i) == sid, "setting id")
+                    check(self.frame_setting_value(r, i) == val, "setting value")
+                check(self.frame_setting_id(r, d["setting_count"]) == 0,
+                      "setting id out of range")
+        d["_handle"] = r
+        return d
+
+    def frame_free(self, d):
+        self.frame_result_free(d.pop("_handle"))
+
+    def frame_build_call(self, fn, args, cap=None, mode="query"):
+        n = c_sz(0xDEAD)
+        if mode in ("query", "exact", "too_small"):
+            rc = fn(*(args + [None, 0, ctypes.byref(n)]))
+            if rc == OK and n.value == 0:
+                return rc, b""
+            if rc != TOO_SMALL:
+                return rc, None
+            need = n.value
+            if mode == "too_small":
+                if need <= 1:
+                    return TOO_SMALL, b""
+                buf = ctypes.create_string_buffer(b"\xAA" * (need + 2))
+                rc = fn(*(args + [ctypes.cast(buf, u8p), need - 1,
+                                  ctypes.byref(n)]))
+                check(rc == TOO_SMALL and n.value == need,
+                      "too-small required")
+                check(buf.raw[:need - 1] == b"\xAA" * (need - 1),
+                      "too-small untouched")
+                return rc, b""
+            outcap = need if mode == "exact" else need + 1
+        else:
+            need = cap if cap is not None else 4096
+            outcap = need
+        buf = ctypes.create_string_buffer(b"\xAA" * (max(need, outcap) + 2))
+        rc = fn(*(args + [ctypes.cast(buf, u8p), outcap, ctypes.byref(n)]))
+        if rc != OK:
+            return rc, None
+        data = buf.raw[:n.value]
+        if mode == "exact":
+            check(n.value == need and buf.raw[n.value] == 0xAA,
+                  "exact cap no NUL")
+        else:
+            check(buf.raw[n.value] == 0, "builder trailing NUL")
+        return rc, data
+
     # -- generic buffer helpers -------------------------------------
     @staticmethod
     def ptr(data):
@@ -702,6 +877,399 @@ def test_hpack_encode(c):
         c.encoder_free(b)
 
 
+
+def frame_cli_record(line):
+    out = run_cli(["frame"], [line])
+    assert len(out) == 1, (line, out)
+    l = out[0].split()
+    if l[0] == "INC":
+        return {"status": 0, "need": int(l[1])}
+    if l[0] == "CERR":
+        return {"status": 2, "err_code": int(l[1])}
+    if l[0] == "SERR":
+        return {"status": 3, "err_stream": int(l[1]), "err_code": int(l[2])}
+    assert l[0] == "FRAME", out
+    vals = [int(x) for x in l[1:]]
+    names = ["frame_type", "flags", "stream", "length", "payload_off",
+             "payload_len", "data_off", "data_len", "pad_len", "has_priority",
+             "exclusive", "dependency", "weight", "code", "last_stream",
+             "promised", "opaque", "setting_count"]
+    rec = {"status": 1}
+    rec.update(dict(zip(names, vals)))
+    return rec
+
+
+def gen_frame_cases():
+    def fr(t, fl, st, pl=b""):
+        return (struct.pack(">I", len(pl))[1:] + bytes([t, fl]) +
+                struct.pack(">I", st) + pl).hex()
+    cases = [
+        fr(0, 0, 1, b"abc"), fr(0, 1, 1, b""), fr(0, 8, 1, b"\x02a\0\0"),
+        fr(0, 8, 1, b""), fr(0, 8, 1, b"\x03\0\0"), fr(0, 8, 1, b"\x00"),
+        fr(0, 0, 0, b"x"), fr(0, 0, 1, b"\xff" * 200),
+        fr(1, 5, 1, b"\x82\x86"), fr(1, 0x20, 1, b"\0\0\0\0\x0f"),
+        fr(1, 0x20, 1, b"\0\0\0"), fr(1, 0x28, 1, b"\x01\x80\0\0\x03\x0f\x82\0"),
+        fr(1, 0x28, 1, b"\x01\0\0\0\0\0"), fr(1, 0, 0, b""),
+        fr(1, 0, 1, b"\0\0\0\x01\x10"), fr(1, 0, 1, b"\0\0\0\x02\x10"),
+        fr(2, 0, 3, b"\0\0\0\x01\x10"), fr(2, 0, 3, b"\0\0\0\x01"),
+        fr(2, 0, 0, b"\0\0\0\x01\x10"), fr(2, 0, 3, b"\0\0\0\x03\x10"),
+        fr(3, 0, 9, b"\0\0\0\x08"), fr(3, 0, 0, b"\0\0\0\x08"),
+        fr(3, 0, 9, b"\0\0\x08"),
+        fr(4, 0, 0, b"\0\x03\0\0\0\x64\0\x04\0\0\xff\xff\x12\x34\0\0\0\x07"),
+        fr(4, 1, 0, b""), fr(4, 1, 0, b"\0\x03\0\0\0\x64"),
+        fr(4, 0, 0, b"\0\x03\0\0\0"), fr(4, 0, 0, b"\0\x03\0\0\0\x02"),
+        fr(4, 0, 0, b"\0\x04\0\x00\x80\0\0\0"), fr(4, 0, 1, b"\0\x03\0\0\0\x64"),
+        fr(5, 4, 1, b"\0\0\0\x02\x82"), fr(5, 0, 1, b"\0\0\0"),
+        fr(5, 8, 1, b"\x01\0\0\0\x02"), fr(5, 8, 1, b"\x01\0\0\0\x02\0"),
+        fr(5, 8, 1, b"\xff\0\0\0\x02\0"),
+        fr(6, 1, 0, b"\x01\x02\x03\x04\x05\x06\x07\x08"), fr(6, 0, 0, b"1234567"),
+        fr(6, 0, 1, b"12345678"), fr(6, 0, 0, b"12345678"),
+        fr(7, 0, 0, b"\0\0\0\x05\0\0\0\x0bbye"), fr(7, 0, 0, b"\0\0\0\x05\0\0\0"),
+        fr(7, 0, 3, b"\0\0\0\x05\0\0\0\0"), fr(7, 0, 0, b"\x80\0\0\x05\0\0\0\x01"),
+        fr(8, 0, 0, b"\x7f\xff\xff\xff"), fr(8, 0, 5, b"\0\0\0\0"),
+        fr(8, 0, 0, b"\x80\0\0\0"), fr(8, 0, 5, b"\0\0\0\0\0"),
+        fr(8, 0, 0, b"\0\0\0\x01"),
+        fr(9, 4, 1, b"\x84"), fr(9, 0, 0, b""), fr(9, 0, 1, b"abc"),
+        fr(0xfa, 0x33, 0, b"ext"), fr(0x0a, 0xff, 7, b"x" * 5),
+        "ffffffff0000000000", "",
+    ]
+    # truncations
+    base_hex = list(cases[:42])
+    for h in base_hex:
+        b = bytes.fromhex(h)
+        for k in (0, 1, 4, 8, 9, max(0, len(b) - 1)):
+            if k < len(b):
+                cases.append(b[:k].hex())
+    # length above max frame size (max=16384)
+    cases.append(fr(0, 0, 1, b"x" * 16385))
+    # random frames/mutations (deterministic)
+    rnd = random.Random(12345)
+    for _ in range(80):
+        t = rnd.randrange(0, 12)
+        fl = rnd.randrange(0, 256)
+        st = 0 if t in (4, 6, 7) and rnd.random() < 0.7 else rnd.randrange(0, 1 << 20)
+        n = rnd.randrange(0, 40)
+        pl = bytes(rnd.randrange(0, 256) for _ in range(n))
+        cases.append(fr(t, fl, st, pl))
+    for _ in range(80):
+        b = bytearray(bytes.fromhex(rnd.choice(base_hex)))
+        if not b:
+            continue
+        op = rnd.randrange(0, 4)
+        if op == 0:
+            b[rnd.randrange(0, len(b))] ^= 1 << rnd.randrange(0, 8)
+        elif op == 1:
+            b = b[:rnd.randrange(0, len(b) + 1)]
+        elif op == 2:
+            b += bytes(rnd.randrange(0, 256) for _ in range(rnd.randrange(1, 8)))
+        else:
+            L = rnd.randrange(0, 300)
+            if len(b) >= 3:
+                b[0], b[1], b[2] = (L >> 16) & 255, (L >> 8) & 255, L & 255
+        cases.append(bytes(b).hex())
+    return cases
+
+
+def test_frames_parse(c):
+    cases = gen_frame_cases()
+    # Run CLI in batches for all cases (max 16384 both roles where relevant)
+    for role in (1, 0):
+        lines = [f"16384 {role} {h if h else '-'}" for h in cases]
+        out = run_cli(["frame"], lines)
+        check(len(out) == len(cases), "CLI frame line count")
+        for h, line in zip(cases, out):
+            rec = {}
+            l = line.split()
+            if l[0] == "INC":
+                rec = {"status": 0, "need": int(l[1])}
+            elif l[0] == "CERR":
+                rec = {"status": 2, "err_code": int(l[1])}
+            elif l[0] == "SERR":
+                rec = {"status": 3, "err_stream": int(l[1]), "err_code": int(l[2])}
+            else:
+                assert l[0] == "FRAME", line
+                vals = [int(x) for x in l[1:]]
+                names = ["frame_type", "flags", "stream", "length",
+                         "payload_off", "payload_len", "data_off", "data_len",
+                         "pad_len", "has_priority", "exclusive", "dependency",
+                         "weight", "code", "last_stream", "promised",
+                         "opaque", "setting_count"]
+                rec = dict(zip(names, vals))
+                rec["status"] = 1
+            data = bytes.fromhex(h) if h else b""
+            got = c.frame_parse_one(data, 16384, role)
+            for key, val in rec.items():
+                check(got[key] == val,
+                      f"frame role={role} case={h[:32]} {key}: {got[key]} != {val}")
+            if rec["status"] == 1:
+                check(got["consumed"] == 9 + got["length"], "consumed")
+            elif rec["status"] == 3:
+                plen = int.from_bytes(data[:3], "big")
+                check(got["consumed"] == 9 + plen, "stream-error consumed")
+            else:
+                check(got["consumed"] == 0, "consumed 0 on non-frame")
+            c.frame_free(got)
+    # Invalid arguments and invalid-handle accessors.
+    check(c.frame_parse(None, 3, 16384, 1) == 0, "frame null input len>0")
+    check(c.frame_parse(None, 0, 16384, 1) > 0, "frame null input len0 ok")
+    r0 = c.frame_parse(None, 0, 16384, 1)
+    check(c.frame_status(r0) == 0 and c.frame_need(r0) == 9, "empty incomplete")
+    c.frame_result_free(r0)
+    check(c.frame_parse(b"x", 1, 16384, 2) == 0, "invalid role")
+    check(c.frame_status(0) == -1, "invalid frame status")
+    check(c.frame_need(0) == 0 and c.frame_length(0) == 0, "invalid frame scalar")
+    check(c.frame_setting_id(0, 0) == 0, "invalid setting id")
+    check(c.frame_setting_value(0, 0) == 0, "invalid setting value")
+    rc, _, n = c._copy(c.lib.anhttp2_frame_payload, [0], 4, "normal")
+    check(rc == INVALID, "invalid frame payload copy")
+    c.frame_result_free(0)
+    c.frame_result_free(-5)
+
+
+def test_frames_build(c):
+    # Header builder.
+    rc, data = c.frame_build_call(c.frame_header_build, [9, 1, 5, 3])
+    check(rc == OK and data == bytes.fromhex("000009010500000003"),
+          "frame_header_build basic")
+    rc, data = c.frame_build_call(c.frame_header_build, [0x1000000, 1, 5, 3])
+    check(rc == -101, "header build length out of range")
+    rc, data = c.frame_build_call(c.frame_header_build, [9, 256, 5, 3])
+    check(rc == -101, "header build type out of range")
+    rc, data = c.frame_build_call(c.frame_header_build, [9, 1, 256, 3])
+    check(rc == -101, "header build flags out of range")
+    rc, data = c.frame_build_call(c.frame_header_build, [9, 1, 5, 1 << 31])
+    check(rc == -101, "header build stream out of range")
+    rc, _ = c.frame_build_call(c.frame_header_build, [9, 1, 5, 3], mode="too_small")
+    check(rc == TOO_SMALL, "header build too small")
+    rc, data = c.frame_build_call(c.frame_header_build, [9, 1, 5, 3], mode="exact")
+    check(rc == OK and len(data) == 9, "header exact no NUL")
+    check(c.frame_header_build(9, 1, 5, 3, None, 4,
+                               ctypes.byref(c_sz())) == INVALID,
+          "header build null out cap>0")
+    check(c.frame_header_build(9, 1, 5, 3, None, 0, None) == INVALID,
+          "header build null out_len")
+
+    # Generic builder: unknown frame type and raw standard payload.
+    payload = b"hello"
+    p, ln, keep = c.ptr(payload)
+    rc, data = c.frame_build_call(c.frame_build, [0xfa, 0x33, 0, p, ln])
+    check(rc == OK and data == bytes.fromhex("000005fa3300000000") + payload,
+          "generic frame build")
+    parsed = c.frame_parse_one(data)
+    check(parsed["status"] == 1 and parsed["frame_type"] == 0xfa and
+          parsed["flags"] == 0x33 and parsed["data"] == payload and
+          parsed["payload"] == payload, "generic build parse")
+    c.frame_free(parsed)
+    rc, _ = c.frame_build_call(c.frame_build, [0xfa, 0x33, 1 << 31, p, ln])
+    check(rc == -101, "generic bad stream")
+    rc, _ = c.frame_build_call(c.frame_build, [0xfa, 0x33, 0, p, 0x1000000])
+    check(rc == -101, "generic huge payload len rejected")
+    rc, _ = c.frame_build_call(c.frame_build, [0xfa, 0x33, 0, None, 2])
+    check(rc == INVALID, "generic null payload")
+    # Zero-length payload with NULL pointer.
+    rc, data = c.frame_build_call(c.frame_build, [0xfa, 0, 0, None, 0])
+    check(rc == OK and data == bytes.fromhex("000000fa0000000000"),
+          "generic zero payload")
+
+    # Typed builders + parse roundtrips.
+    data_bytes = b"abc"
+    pdata, dlen, _ = c.ptr(data_bytes)
+    rc, frame = c.frame_build_call(
+        c.frame_build_data, [1, True, True, 2, pdata, dlen, 16384])
+    check(rc == OK, "build data")
+    got = c.frame_parse_one(frame)
+    check(got["status"] == 1 and got["frame_type"] == 0 and
+          got["flags"] == 9 and got["stream"] == 1 and got["data"] == b"abc" and
+          got["pad_len"] == 2 and got["length"] == 6, "data roundtrip")
+    c.frame_free(got)
+
+    frag = b"xy"
+    pf, flen, _ = c.ptr(frag)
+    rc, frame = c.frame_build_call(
+        c.frame_build_headers,
+        [3, False, True, True, 1, True, True, 1, 15, pf, flen, 16384])
+    check(rc == OK, "build headers")
+    got = c.frame_parse_one(frame)
+    check(got["status"] == 1 and got["frame_type"] == 1 and
+          got["flags"] == 4 | 8 | 32 and got["stream"] == 3 and
+          got["has_priority"] == 1 and got["exclusive"] == 1 and
+          got["dependency"] == 1 and got["weight"] == 15 and
+          got["pad_len"] == 1 and got["data"] == b"xy", "headers roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(c.frame_build_priority, [5, True, 2, 7])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 2 and got["exclusive"] == 1 and
+          got["dependency"] == 2 and got["weight"] == 7, "priority roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(c.frame_build_rst_stream, [5, 8])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 3 and got["code"] == 8 and
+          got["length"] == 4, "rst roundtrip")
+    c.frame_free(got)
+
+    params = bytes.fromhex("00040000ffff000500004000000300000064")
+    pp, pl, _ = c.ptr(params)
+    rc, frame = c.frame_build_call(
+        c.frame_build_settings, [False, pp, pl, 16384, 1])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 4 and got["setting_count"] == 3,
+          "settings roundtrip")
+    check(got["payload"] == params, "settings payload copy")
+    check(c.frame_setting_id(got["_handle"], 0) == 4 and
+          c.frame_setting_value(got["_handle"], 0) == 65535 and
+          c.frame_setting_id(got["_handle"], 2) == 3 and
+          c.frame_setting_value(got["_handle"], 2) == 100,
+          "settings accessors")
+    c.frame_free(got)
+    rc, frame = c.frame_build_call(
+        c.frame_build_settings, [True, None, 0, 16384, 1])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 4 and got["flags"] == 1 and
+          got["setting_count"] == 0 and got["payload"] == b"", "settings ack")
+    c.frame_free(got)
+    rc, _ = c.frame_build_call(
+        c.frame_build_settings, [True, pp, 6, 16384, 1])
+    check(rc == -106, "settings ack payload frame size error")
+    rc, _ = c.frame_build_call(
+        c.frame_build_settings, [False, pp, 5, 16384, 1])
+    check(rc == -106, "settings bad length multiple")
+    bad_push = bytes.fromhex("000200000001")
+    bp, bl, _ = c.ptr(bad_push)
+    # role is the receiver role: receiver server (1) accepts client ENABLE_PUSH=1;
+    # receiver client (0) rejects a server sending ENABLE_PUSH=1.
+    rc, _ = c.frame_build_call(
+        c.frame_build_settings, [False, bp, bl, 16384, 1])
+    check(rc == OK, "settings enable_push=1 allowed from client sender")
+    rc, _ = c.frame_build_call(
+        c.frame_build_settings, [False, bp, bl, 16384, 0])
+    check(rc == -101, "settings enable_push=1 rejected from server sender")
+    rc, _ = c.frame_build_call(
+        c.frame_build_settings, [False, bp, bl, 16384, 7])
+    check(rc == INVALID, "settings invalid role")
+
+    rc, frame = c.frame_build_call(
+        c.frame_build_push_promise, [1, True, False, 0, 2, pf, flen, 16384])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 5 and got["promised"] == 2 and
+          got["data"] == b"xy", "push promise roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(
+        c.frame_build_ping, [True, 0x1122334455667788])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 6 and got["flags"] == 1 and
+          got["opaque"] == 0x1122334455667788 and got["length"] == 8,
+          "ping roundtrip")
+    c.frame_free(got)
+
+    dbg = b"bye"
+    pd, dl, _ = c.ptr(dbg)
+    rc, frame = c.frame_build_call(c.frame_build_goaway, [5, 11, pd, dl, 16384])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 7 and got["last_stream"] == 5 and
+          got["code"] == 11 and got["data"] == b"bye", "goaway roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(c.frame_build_window_update, [5, 7])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 8 and got["code"] == 7 and
+          got["stream"] == 5, "window update roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(
+        c.frame_build_continuation, [5, True, pf, flen, 16384])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 9 and got["flags"] == 4 and
+          got["data"] == b"xy", "continuation roundtrip")
+    c.frame_free(got)
+
+    rc, frame = c.frame_build_call(
+        c.frame_build_unknown, [250, 51, 0, pd, dl, 16384])
+    got = c.frame_parse_one(frame)
+    check(rc == OK and got["frame_type"] == 250 and got["flags"] == 51 and
+          got["data"] == b"bye", "unknown roundtrip")
+    c.frame_free(got)
+
+    # Builder validation errors.
+    p1, l1, _ = c.ptr(b"a")
+    checks = [
+        (c.frame_build_data, [0, False, False, 0, p1, l1, 16384], -101),
+        (c.frame_build_data, [1, False, True, 256, p1, l1, 16384], -101),
+        (c.frame_build_data, [1, False, False, 0, p1, l1, 16384, ], -3),
+    ]
+    rc, _ = c.frame_build_call(c.frame_build_data,
+                               [0, False, False, 0, p1, l1, 16384])
+    check(rc == -101, "data stream 0")
+    rc, _ = c.frame_build_call(c.frame_build_data,
+                               [1, False, True, 256, p1, l1, 16384])
+    check(rc == -101, "data pad_len > 255")
+    big = bytes(16385)
+    pb, lbl, _ = c.ptr(big)
+    rc, _ = c.frame_build_call(c.frame_build_data,
+                               [1, False, False, 0, pb, lbl, 16384])
+    check(rc == -106, "data exceeds max frame size")
+    rc, _ = c.frame_build_call(c.frame_build_headers,
+                               [1, False, True, False, 0, True, False, 1, 0,
+                                pf, flen, 16384])
+    check(rc == -101, "headers self dependency")
+    rc, _ = c.frame_build_call(c.frame_build_headers,
+                               [1, False, True, False, 0, False, False, 0, 256,
+                                pf, flen, 16384])
+    check(rc == -101, "headers weight > 255")
+    rc, _ = c.frame_build_call(c.frame_build_priority, [0, False, 0, 0])
+    check(rc == -101, "priority stream 0")
+    rc, _ = c.frame_build_call(c.frame_build_rst_stream, [0, 0])
+    check(rc == -101, "rst stream 0")
+    rc, _ = c.frame_build_call(c.frame_build_rst_stream, [1, 1 << 32])
+    check(rc == -101, "rst code out of range")
+    rc, _ = c.frame_build_call(c.frame_build_ping, [False, 0])
+    check(rc == OK, "ping ok")
+    rc, _ = c.frame_build_call(c.frame_build_push_promise,
+                               [1, True, False, 0, 0, pf, flen, 16384])
+    check(rc == -101, "push promised 0")
+    rc, _ = c.frame_build_call(c.frame_build_push_promise,
+                               [0, True, False, 0, 2, pf, flen, 16384])
+    check(rc == -101, "push stream 0")
+    rc, _ = c.frame_build_call(c.frame_build_goaway,
+                               [1 << 31, 0, None, 0, 16384])
+    check(rc == -101, "goaway last stream out of range")
+    rc, _ = c.frame_build_call(c.frame_build_goaway, [0, 0, pb, lbl, 16384])
+    check(rc == -106, "goaway debug too long")
+    rc, _ = c.frame_build_call(c.frame_build_window_update, [0, 0])
+    check(rc == -101, "window increment 0")
+    rc, _ = c.frame_build_call(c.frame_build_window_update, [0, 1 << 31])
+    check(rc == -101, "window increment too large")
+    rc, _ = c.frame_build_call(c.frame_build_continuation,
+                               [0, True, pf, flen, 16384])
+    check(rc == -101, "continuation stream 0")
+    rc, _ = c.frame_build_call(c.frame_build_unknown,
+                               [8, 0, 0, pd, dl, 16384])
+    check(rc == -101, "unknown type < 9")
+    # Null/out_len validation across builders.
+    check(c.frame_build_ping(False, 0, None, 4, ctypes.byref(c_sz())) == INVALID,
+          "ping null out cap>0")
+    check(c.frame_build_window_update(0, 1, None, 0, None) == INVALID,
+          "window update null out_len")
+    check(c.frame_build_data(1, False, False, 0, None, 3, 16384, None, 0,
+                             ctypes.byref(c_sz())) == INVALID,
+          "data null payload ptr")
+    # Mutable input copies: result owns payload after caller buffer changes.
+    raw = bytes.fromhex("000003000000000001") + b"abc"
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    r = c.frame_parse(ctypes.cast(buf, u8p), len(raw), 16384, 1)
+    for i in range(len(raw)):
+        buf[i] = b"Z"
+    check(c.frame_status(r) == 1, "mutable parse status")
+    n = c_sz(0)
+    ob = ctypes.create_string_buffer(8)
+    rc = c.lib.anhttp2_frame_data(r, ctypes.cast(ob, u8p), 8, ctypes.byref(n))
+    check(rc == OK and n.value == 3 and ob.raw[:3] == b"abc",
+          "parse result owns input copy")
+    c.frame_result_free(r)
+
+
 def main():
     if not os.path.exists(LIB):
         raise SystemExit(f"missing shared library {LIB}; run make lib")
@@ -715,6 +1283,8 @@ def main():
     test_hpack_decode_vectors(c)
     test_hpack_errors_and_updates(c)
     test_hpack_encode(c)
+    test_frames_parse(c)
+    test_frames_build(c)
     check(c.copy_string(c.error_name, 0) == b"NO_ERROR", "error_name 0")
     check(c.copy_string(c.error_name, 6) == b"FRAME_SIZE_ERROR", "error_name 6")
     check(c.copy_string(c.error_name, -1) == b"invalid argument", "error_name -1")

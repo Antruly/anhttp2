@@ -148,6 +148,114 @@ int main(void) {
     anhttp2_hpack_decoder_free(dec);
     anhttp2_hpack_decoder_free(-1);
 
+    /* Frame builders and parsing. */
+    rc = anhttp2_frame_build_ping(true, 0x1122334455667788ULL, NULL, 0, &n);
+    CHECK(rc == ANHTTP2_ERR_BUFFER_TOO_SMALL && n == 17, "ping size query");
+    rc = anhttp2_frame_build_ping(true, 0x1122334455667788ULL, out,
+                                  sizeof(out), &n);
+    CHECK(rc == ANHTTP2_OK && n == 17 && out[0] == 0 && out[1] == 0 &&
+              out[2] == 8 && out[3] == 6 && out[4] == 1 && out[5] == 0 &&
+              out[9] == 0x11 && out[16] == 0x88 && out[17] == 0,
+          "ping build");
+    anhttp2_frame_result fr = anhttp2_frame_parse(out, n, 16384, 1);
+    CHECK(fr > 0, "ping parse handle");
+    CHECK(anhttp2_frame_status(fr) == ANHTTP2_FV_FRAME,
+          "ping frame status");
+    CHECK(anhttp2_frame_type(fr) == 6 && anhttp2_frame_flags(fr) == 1 &&
+              anhttp2_frame_stream_id(fr) == 0 &&
+              anhttp2_frame_length(fr) == 8 &&
+              anhttp2_frame_consumed(fr) == 17 &&
+              anhttp2_frame_ping_opaque(fr) == 0x1122334455667788ULL,
+          "ping fields");
+    uint8_t payload[17];
+    rc = anhttp2_frame_payload(fr, payload, sizeof(payload), &n);
+    CHECK(rc == ANHTTP2_OK && n == 8 &&
+              memcmp(payload, out + 9, 8) == 0, "ping payload copy");
+    anhttp2_frame_result_free(fr);
+
+    /* DATA with padding and owned input copy. */
+    static const uint8_t abc[3] = {'a', 'b', 'c'};
+    uint8_t dbuf[32];
+    rc = anhttp2_frame_build_data(1, true, true, 2, abc, 3, 16384, dbuf,
+                                  sizeof(dbuf), &n);
+    CHECK(rc == ANHTTP2_OK && n == 15, "data build padded");
+    fr = anhttp2_frame_parse(dbuf, n, 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_FRAME,
+          "data parse status");
+    CHECK(anhttp2_frame_type(fr) == 0 && anhttp2_frame_flags(fr) == 9 &&
+              anhttp2_frame_data_len(fr) == 3 &&
+              anhttp2_frame_pad_len(fr) == 2, "data fields");
+    memset(dbuf, 'Z', n);
+    rc = anhttp2_frame_data(fr, payload, sizeof(payload), &n);
+    CHECK(rc == ANHTTP2_OK && n == 3 && memcmp(payload, "abc", 3) == 0,
+          "parse result owns input copy");
+    anhttp2_frame_result_free(fr);
+
+    /* SETTINGS with settings accessors. */
+    static const uint8_t settings[] = {0x00, 0x04, 0x00, 0x00, 0xff, 0xff,
+                                       0x00, 0x03, 0x00, 0x00, 0x00, 0x64};
+    rc = anhttp2_frame_build_settings(false, settings, sizeof(settings), 16384,
+                                      1, dbuf, sizeof(dbuf), &n);
+    CHECK(rc == ANHTTP2_OK && n == 21, "settings build");
+    fr = anhttp2_frame_parse(dbuf, n, 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_FRAME &&
+              anhttp2_frame_setting_count(fr) == 2 &&
+              anhttp2_frame_setting_id(fr, 0) == 4 &&
+              anhttp2_frame_setting_value(fr, 0) == 65535 &&
+              anhttp2_frame_setting_id(fr, 1) == 3 &&
+              anhttp2_frame_setting_value(fr, 1) == 100 &&
+              anhttp2_frame_setting_id(fr, 2) == 0,
+          "settings accessors");
+    anhttp2_frame_result_free(fr);
+
+    /* HEADERS roundtrip and error classification. */
+    static const uint8_t frag[2] = {0x82, 0x86};
+    rc = anhttp2_frame_build_headers(3, false, true, false, 0, false, false, 0,
+                                     0, frag, 2, 16384, dbuf, sizeof(dbuf), &n);
+    CHECK(rc == ANHTTP2_OK, "headers build");
+    fr = anhttp2_frame_parse(dbuf, n, 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_FRAME &&
+              anhttp2_frame_type(fr) == 1 && anhttp2_frame_flags(fr) == 4 &&
+              anhttp2_frame_data_len(fr) == 2, "headers parse");
+    anhttp2_frame_result_free(fr);
+    static const uint8_t c_prio[9] = {0, 0, 4, 2, 0, 0, 0, 0, 1};
+    static const uint8_t s_prio[9] = {0, 0, 5, 2, 0, 0, 0, 0, 1};
+    (void)c_prio;
+    fr = anhttp2_frame_parse(s_prio, sizeof(s_prio), 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_INCOMPLETE &&
+              anhttp2_frame_need(fr) == 14, "incomplete parse");
+    anhttp2_frame_result_free(fr);
+    static const uint8_t bad_rst[13] = {0, 0, 4, 3, 0, 0, 0, 0, 0,
+                                        0, 0, 0, 8};
+    fr = anhttp2_frame_parse(bad_rst, sizeof(bad_rst), 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_CONN_ERROR &&
+              anhttp2_frame_error_code(fr) == 1, "conn error parse");
+    anhttp2_frame_result_free(fr);
+    static const uint8_t bad_prio[13] = {0, 0, 4, 2, 0, 0, 0, 0, 1,
+                                         0, 0, 0, 0};
+    fr = anhttp2_frame_parse(bad_prio, sizeof(bad_prio), 16384, 1);
+    CHECK(fr > 0 && anhttp2_frame_status(fr) == ANHTTP2_FV_STREAM_ERROR &&
+              anhttp2_frame_error_stream(fr) == 1 &&
+              anhttp2_frame_error_code(fr) == 6, "stream error parse");
+    anhttp2_frame_result_free(fr);
+
+    /* Builder errors and buffer semantics. */
+    CHECK(anhttp2_frame_build_rst_stream(0, 0, NULL, 0, &n) == -101,
+          "rst stream 0 protocol error");
+    CHECK(anhttp2_frame_build_rst_stream(1, 0, NULL, 0, NULL) ==
+              ANHTTP2_ERR_INVALID_ARGUMENT,
+          "builder null out_len");
+    uint8_t tiny[4];
+    CHECK(anhttp2_frame_build_rst_stream(1, 0, tiny, sizeof(tiny), &n) ==
+              ANHTTP2_ERR_BUFFER_TOO_SMALL && n == 13,
+          "builder too small");
+    CHECK(anhttp2_frame_status(0) == -1 && anhttp2_frame_need(0) == 0,
+          "invalid frame handle accessors");
+    anhttp2_frame_result_free(0);
+    anhttp2_frame_result_free(-2);
+    CHECK(anhttp2_frame_parse(NULL, 3, 16384, 1) == 0, "frame NULL input");
+    CHECK(anhttp2_frame_parse(frag, 2, 16384, 9) == 0, "frame invalid role");
+
     CHECK(anhttp2_error_name(6, out, sizeof(out), &n) == ANHTTP2_OK &&
               n == 16 && memcmp(out, "FRAME_SIZE_ERROR", 16) == 0,
           "error name");
