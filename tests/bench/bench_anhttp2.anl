@@ -9,7 +9,7 @@
           hpack_dec_set_max_header_list_size
           hpack_enc_new hpack_enc_free hpack_enc_encode
           hpack_enc_set_huffman))
-  (import "../../src/huffman.anl" (only huffman_decode))
+  (import "../../src/huffman.anl" (only huffman_decode huffman_decode_into))
   (import "../../src/frame.anl" (only frame_parse))
   (import "../../src/conn.anl"
     (only conn_new_ex conn_free conn_feed conn_ev_count conn_ev_type
@@ -23,9 +23,11 @@
     (return (cast wrap u64 (str.load_u32_le s p))))
 
   (fn sum_bytes
-    (params (s string) (off u64) (n u64))
+    (params (s string) (off u64) (n u64) (base_addr u64))
     (ret u64)
     (effects alloc)
+    ;; base_addr is the address of s[0] (the frame buffer's data address), used
+    ;; to align the 32-byte SIMD sweep to 32-byte boundaries.
     (let acc (const u64 0))
     (let i (const u64 0))
     (let lim (sub n (band n (const u64 7))))
@@ -36,6 +38,36 @@
         (let rems (band (sub slen off) (const u64 18446744073709551584)))
         (set simlim (if (lt rems lim) rems lim)))
       (do))
+    (let vlim (band simlim (const u64 18446744073709551584)))
+    (let delta (band (sub (const u64 32) (band (add base_addr off) (const u64 31)))
+                     (const u64 31)))
+    (let vend (const u64 0))
+    (if (eq delta (const u64 0))
+      (do (set vend vlim))
+      (do
+        (if (ge vlim (const u64 32))
+          (do (set vend (add delta (sub vlim (const u64 32)))))
+          (do (set vend (const u64 0))))))
+    ;; Head/tail bytes outside the aligned 32-byte region (32 bytes total when
+    ;; the region is shifted by delta > 0) are folded per byte-lane mod 8.
+    (let hasreg (and (gt delta (const u64 0)) (ge vlim (const u64 32))))
+    (if hasreg
+      (do
+        (let p (const u64 0))
+        (while (lt p delta)
+          (do
+            (let bp (cast wrap u64 (str.byte_at_unchecked s (add off p))))
+            (set acc (bxor acc (shl bp (shl (band p (const u64 7)) (const u64 3)))))
+            (set p (add p (const u64 1)))))
+        (let q (const u64 0))
+        (let tailn (sub (const u64 32) delta))
+        (while (lt q tailn)
+          (do
+            (let idx (add vend q))
+            (let bq (cast wrap u64 (str.byte_at_unchecked s (add off idx))))
+            (set acc (bxor acc (shl bq (shl (band idx (const u64 7)) (const u64 3)))))
+            (set q (add q (const u64 1))))))
+      (do))
     (let vacc0 (simd.splat_u8_32 (const u32 0)))
     (let vacc1 (simd.splat_u8_32 (const u32 0)))
     (let vacc2 (simd.splat_u8_32 (const u32 0)))
@@ -44,7 +76,8 @@
     (let vacc5 (simd.splat_u8_32 (const u32 0)))
     (let vacc6 (simd.splat_u8_32 (const u32 0)))
     (let vacc7 (simd.splat_u8_32 (const u32 0)))
-    (while (le (add i (const u64 512)) simlim)
+    (set i delta)
+    (while (le (add i (const u64 512)) vend)
       (do
         (set vacc0 (simd.xor (simd.xor vacc0 (simd.load_str32_unchecked s (add off i)))
                              (simd.load_str32_unchecked s (add off (add i (const u64 256))))))
@@ -63,24 +96,37 @@
         (set vacc7 (simd.xor (simd.xor vacc7 (simd.load_str32_unchecked s (add off (add i (const u64 224)))))
                              (simd.load_str32_unchecked s (add off (add i (const u64 480))))))
         (set i (add i (const u64 512)))))
-    (while (le (add i (const u64 32)) simlim)
+    (while (le (add i (const u64 32)) vend)
       (do
         (let v (simd.load_str32_unchecked s (add off i)))
         (set vacc0 (simd.xor vacc0 v))
         (set i (add i (const u64 32)))))
-    (let vacc (simd.xor (simd.xor vacc0 vacc1) (simd.xor vacc2 vacc3)))
-    (let vaccb (simd.xor (simd.xor vacc4 vacc5) (simd.xor vacc6 vacc7)))
-    (set vacc (simd.xor vacc vaccb))
-    (let xm (simd.load_str32_unchecked "\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}" (const u64 0)))
-    (set vacc (simd.xor vacc (simd.shuffle_u8 vacc xm)))
-    (let j (const u64 0))
-    (while (lt j (const u64 8))
+    (if (lt delta vend)
       (do
-        (let x0 (cast wrap u64 (simd.extract vacc j)))
-        (let x1 (cast wrap u64 (simd.extract vacc (add j (const u64 16)))))
-        (let bv (bxor x0 x1))
-        (set acc (bor acc (shl bv (shl j (const u64 3)))))
-        (set j (add j (const u64 1)))))
+        (let vacc (simd.xor (simd.xor vacc0 vacc1) (simd.xor vacc2 vacc3)))
+        (let vaccb (simd.xor (simd.xor vacc4 vacc5) (simd.xor vacc6 vacc7)))
+        (set vacc (simd.xor vacc vaccb))
+        (let xm (simd.load_str32_unchecked "\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}" (const u64 0)))
+        (set vacc (simd.xor vacc (simd.shuffle_u8 vacc xm)))
+        (let j (const u64 0))
+        (let w (const u64 0))
+        (while (lt j (const u64 8))
+          (do
+            (let x0 (cast wrap u64 (simd.extract vacc j)))
+            (let x1 (cast wrap u64 (simd.extract vacc (add j (const u64 16)))))
+            (let bv (bxor x0 x1))
+            (set w (bor w (shl bv (shl j (const u64 3)))))
+            (set j (add j (const u64 1)))))
+        (let r (band delta (const u64 7)))
+        (if (ne r (const u64 0))
+          (do
+            ;; Rotate the folded word so byte lanes align to byte offsets mod 8.
+            (let rot (shl r (const u64 3)))
+            (set w (bor (shl w rot) (shr w (sub (const u64 64) rot)))))
+          (do))
+        (set acc (bxor acc w)))
+      (do))
+    (set i vlim)
     (while (lt i lim)
       (do
         (let v8 (cast wrap u64 (str.load_u64_le s (add off i))))
@@ -196,9 +242,33 @@
     (return (sub t1 t0)))
 
   (fn bench_huffman
-    (params (raw string) (iters u64))
+    (params (raw string) (iters u64) (into bool))
     (ret u64)
     (effects io alloc)
+    (if into
+      (do
+        (let ob (bytes.new (add (mul (str.len raw) (const u64 2)) (const u64 16))))
+        (let ichk (const u64 0))
+        (let iw (const u64 0))
+        (while (lt iw (const u64 20))
+          (do
+            (let iok (call huffman_decode_into ob raw (const u64 0) (str.len raw)))
+            (if iok (do) (do))
+            (set ichk (bxor ichk (bytes.len ob)))
+            (set iw (add iw (const u64 1)))))
+        (let ii (const u64 0))
+        (let it0 (time.monotonic_ns))
+        (while (lt ii iters)
+          (do
+            (let iok2 (call huffman_decode_into ob raw (const u64 0) (str.len raw)))
+            (if iok2 (do) (do))
+            (set ichk (bxor ichk (bytes.len ob)))
+            (set ii (add ii (const u64 1)))))
+        (let it1 (time.monotonic_ns))
+        (if (eq ichk (const u64 999999999999999999)) (do (print "chk=") (println ichk)) (do))
+        (bytes.free ob)
+        (return (sub it1 it0)))
+      (do))
     (let chk (const u64 0))
     (let w (const u64 0))
     (while (lt w (const u64 20))
@@ -276,7 +346,7 @@
     (return (sub t1 t0)))
 
   (fn bench_data16k
-    (params (frame string) (iters u64))
+    (params (frame string) (base_addr u64) (iters u64))
     (ret u64)
     (effects io alloc)
     (let chk (const u64 0))
@@ -284,7 +354,7 @@
     (while (lt w (const u64 20))
       (do
         (let fv (call frame_parse frame (const u64 0) (str.len frame) (const u64 16384)))
-        (set chk (bxor chk (call sum_bytes frame (get fv data_off) (get fv data_len))))
+        (set chk (bxor chk (call sum_bytes frame (get fv data_off) (get fv data_len) base_addr)))
         (drop fv)
         (set w (add w (const u64 1)))))
     (let i (const u64 0))
@@ -292,7 +362,7 @@
     (while (lt i iters)
       (do
         (let fv2 (call frame_parse frame (const u64 0) (str.len frame) (const u64 16384)))
-        (set chk (bxor chk (call sum_bytes frame (get fv2 data_off) (get fv2 data_len))))
+        (set chk (bxor chk (call sum_bytes frame (get fv2 data_off) (get fv2 data_len) base_addr)))
         (drop fv2)
         (set i (add i (const u64 1)))))
     (let t1 (time.monotonic_ns))
@@ -369,7 +439,7 @@
     (return (sub t1 t0)))
 
   (fn run_entry
-    (params (idx u64) (kind u32) (payload string))
+    (params (idx u64) (kind u32) (payload string) (into bool))
     (ret unit)
     (effects io alloc)
     (if (eq kind (const u32 0))
@@ -387,7 +457,7 @@
     (if (eq kind (const u32 2))
       (do
         (let iters3 (const u64 2000))
-        (let ns3 (call bench_huffman payload iters3))
+        (let ns3 (call bench_huffman payload iters3 into))
         (call emit idx iters3 ns3)
         (return (const unit))) (do))
     (if (eq kind (const u32 3))
@@ -399,9 +469,18 @@
         (return (const unit))) (do))
     (if (eq kind (const u32 4))
       (do
+        ;; Keep the frame in a bytes buffer so the harness can query its base
+        ;; address (bytes.data_addr) once and align the checksum's SIMD sweep;
+        ;; the zero-copy string view is parsed and checksummed unchanged.
+        (let fbuf (bytes.new (str.len payload)))
+        (let ap (bytes.append_str fbuf payload))
+        (drop ap)
+        (let fview (bytes.as_string fbuf (const u64 0) (str.len payload)))
+        (let fbase (bytes.data_addr fbuf))
         (let iters4 (const u64 500))
-        (let ns5 (call bench_data16k payload iters4))
+        (let ns5 (call bench_data16k fview fbase iters4))
         (call emit idx iters4 ns5)
+        (bytes.free fbuf)
         (return (const unit))) (do))
     (if (eq kind (const u32 5))
       (do
@@ -419,6 +498,7 @@
     (ret u32)
     (effects io alloc)
     (let path (args.get (const u64 0)))
+    (let into (str.eq (args.get (const u64 1)) "into"))
     (let data (file.read_all path))
     (let count (call rd32 data (const u64 0)))
     (let pos (const u64 4))
@@ -431,7 +511,7 @@
         (set pos (add pos (const u64 4)))
         (let payload (str.slice data pos length))
         (set pos (add pos length))
-        (call run_entry idx kind payload)
+        (call run_entry idx kind payload into)
         (drop payload)
         (set idx (add idx (const u64 1)))))
     (return (const u32 0)))
