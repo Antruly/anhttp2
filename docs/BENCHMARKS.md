@@ -112,12 +112,12 @@ driver and nghttp2 client/server sessions, alternating 9 rounds pinned to core
 
 | workload | anhttp2 ns/op | nghttp2 ns/op | nghttp2/anhttp2 | ops |
 | --- | ---: | ---: | ---: | ---: |
-| flow_request_response | 2227.2 | 2545.5 | 1.14x | 2000 |
-| flow_request_response_1k | 2641.0 | 1387.5 | 0.53x | 1000 |
-| flow_small_window | 7060.0 | 9083.6 | 1.29x | 2000 |
-| flow_large_stream | 18634.5 | 2334.7 | 0.13x | 250 |
-| flow_push_promise | 3427.3 | 3530.0 | 1.03x | 2000 |
-| flow_close_rst | 679.7 | 224.2 | 0.33x | 2000 |
+| flow_request_response | 2455.2 | 2549.2 | 1.04x | 2000 |
+| flow_request_response_1k | 1237.9 | 1334.9 | 1.08x | 1000 |
+| flow_small_window | 6911.6 | 9037.3 | 1.31x | 2000 |
+| flow_large_stream | 18531.6 | 2244.3 | 0.12x | 250 |
+| flow_push_promise | 3382.7 | 3601.3 | 1.06x | 2000 |
+| flow_close_rst | 678.2 | 228.9 | 0.34x | 2000 |
 
 Interpretation: no-body/small-window/push flows are at parity or modestly
 faster in this harness; the 32 KiB stream flow is slower because the C ABI
