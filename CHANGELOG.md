@@ -37,9 +37,30 @@ Entries are generated from conventional commit subjects.
   baseline`; workloads `hpack_decode_browser`, `hpack_decode_100`,
   `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
   `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
+- `huffman_decode_into(out_bytes, s, off, len)`: decode into a caller-owned
+  reusable `bytes` buffer; benchmark `into` mode (`tests/bench/run_into.py`)
+  reports its timing and peak RSS alongside the string-returning API.
 - Repository rules and documentation aligned with the AnLang repositories.
 
 ### Changed
+
+- Performance round 5: `data_16k` aligns its 32-byte AVX2 XOR sweep using the
+  `bytes.data_addr` base of the frame's bytes buffer (leading/trailing 32 bytes
+  folded as byte-lane XORs and the fold rotated by the alignment offset),
+  reaching 172.8 ns median (3.87x nghttp2, 1.62x hidi from 1.03x). The Huffman
+  decoder writes decoded bytes through a raw output pointer after one reserve /
+  length-set and exposes `huffman_decode_into(out_bytes, s, off, len)` for
+  caller-owned reusable buffers; `huffman_decode` is 1.80x nghttp2 / 1.42x
+  hidi, and the reusable-buffer path peaks at ~2.6 MB for the full bundle
+  (`tests/bench/run_into.py`, old string API ~10.4 MB with ~8 MB retained
+  immutable strings). Connection continuation blocks reuse a `bytes` buffer
+  (removing retained per-block strings), HTTP span validation reads raw `u32`
+  pointers, HPACK block-cache replay copies records with 64-bit word loads and
+  stores, and repeated identical cached request blocks reuse the memoized
+  validation result. `request_stream` callgrind Ir dropped from 17.21M to
+  11.39M (-33.8%) and median is 346.8 ns (6.81x nghttp2 / 2.80x hidi);
+  `headers_block` is 2.11x / 2.08x. All 9 workloads are >= 1.42x hidi and
+  >= 1.74x nghttp2.
 
 - Performance round 4: the Huffman encoder accumulates bits in a 64-bit
   register and writes 4/8-byte chunks directly into a pre-sized `bytes` buffer

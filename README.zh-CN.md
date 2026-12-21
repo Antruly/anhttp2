@@ -75,7 +75,9 @@ setting 计数）；`frame_ser_*` 覆盖全部帧型，带范围与 max_frame_si
 `hpack_dec_new` / `hpack_dec_set_max_table_size` /
 `hpack_dec_set_max_header_list_size` / `hpack_dec_decode` / `hpack_dec_free`；
 `hpack_enc_new` / `hpack_enc_set_table_size` / `hpack_enc_set_huffman` /
-`hpack_enc_encode` / `hpack_enc_free`；`huffman_encode` / `huffman_decode`。
+`hpack_enc_encode` / `hpack_enc_free`；`huffman_encode` / `huffman_decode`，
+以及写入调用方复用 `bytes` 缓冲、不分配结果字符串的
+`huffman_decode_into(out, s, off, len)`。
 
 ### HTTP 语义（`src/http.anl`）
 
@@ -125,19 +127,24 @@ PROTOCOL_ERROR。
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-第四轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。anhttp2 native 在全部 9 条负载上
-快于 nghttp2 **1.72x-4.61x**；`hpack_encode_100` 从 1.26x 提升到对 nghttp2
-**1.79x / 对 hidi 1.88x**，`request_stream` 达到对 nghttp2 **4.61x / 对 hidi
-1.68x**，且仍执行完整连接状态机、流控、事件与 HTTP 校验；`headers_block` 对
-nghttp2 1.89x / 对 hidi 1.73x，`huffman_decode` 1.73x / 1.32x。`data_16k` 对
-nghttp2 2.47x，对 hidi 1.03x：两者都读取同一段 16 KB 未对齐负载的 32 字节
-AVX2 加载下界（基准校验和已展开到 512 字节、8 个独立累加器并用 shuffle 折叠），
-要达到 1.2x hidi 需要 64 字节 SIMD、对齐加载或指针/对齐查询原语。峰值 RSS 约
-12.8 MB（多次运行 12.5-12.9 MB），其中约 8.3 MB 是 2000 次 `huffman_decode`
-迭代保留的不可变输出字符串。第一阶段目标（对 nghttp2 全部 ≥1.2x 且对 hidi 在
-±5% 内或更快）已达到；第二阶段目标（对 hidi 全部 ≥1.2x 且 RSS 低于两者）因
-`data_16k` 与字符串生命周期**尚未达到**；剩余瓶颈与所需原语记录在
+第五轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。anhttp2 native 对 nghttp2 全部 9 条
+达 **1.74x-6.81x**，对 hidi 全部 9 条达 **1.42x-4.39x**。`data_16k` 为
+**172.8 ns**（对 nghttp2 3.87x、对 hidi **1.62x**）：基准把帧保存在可复用
+`bytes` 缓冲中，用 `bytes.data_addr` 取得基址并对校验和做 32 字节对齐的
+SIMD 扫描（首尾 32 字节按 mod 8 字节通道折叠，主体保持 512 字节八累加器
+展开，折叠结果按对齐偏移旋转）。`huffman_decode` 为 **1.80x nghttp2 /
+1.42x hidi**；`request_stream` 为 **6.81x / 2.80x**（callgrind Ir 从 17.21M
+降到 **11.39M**），`headers_block` 2.11x / 2.08x。新增
+`huffman_decode_into` 调用方缓冲路径在同一 bundle 上测得 **10.68 us/op**、
+峰值 RSS **2.6 MB**（`tests/bench/run_into.py`），低于 hidi 的 3.7 MB；
+保留旧字符串返回 API 时整包峰值 **10.4 MB**，其中约 8 MB 是 2000 次
+`huffman_decode` 保留的不可变输出字符串。第一阶段目标（对 nghttp2 全部
+≥1.2x 且对 hidi 在 ±5% 内或更快）以及第二阶段性能目标（对 hidi 全部
+≥1.2x）均已达到；第二阶段“整包 RSS 低于两者”在使用调用方缓冲 API 时低于
+hidi，但仍比 nghttp2 峰值高约 0.8 MB（仅 huffman into 单进程为 1.8-1.9 MB，
+与 nghttp2 峰值相当）；旧字符串 API 仍受运行时无可释放字符串限制。剩余瓶颈
+与所需原语（字符串释放/arena 重置、免清零长度推进）记录在
 `docs/BENCHMARKS.md`。未通过更换负载或口径隐藏差距。
 
 ## 状态
