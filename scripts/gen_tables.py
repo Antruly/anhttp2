@@ -144,6 +144,7 @@ def parse_huff():
     slow = 0
     paircount = 0
     FAST_BITS = 14
+    fast_bits = bytearray()
     for p in range(1 << FAST_BITS):
         node = 0
         len1 = 0
@@ -158,6 +159,7 @@ def parse_huff():
         if len1 == 0:
             slow += 1
             ent = 0
+            fast_bits.append(0)
         else:
             assert sym1 < 256, sym1
             len2 = 0
@@ -176,15 +178,18 @@ def parse_huff():
             if len2:
                 total = len1 + len2
                 paircount += 1
-                # low byte = consumed bits (0 = long prefix), byte1..2 =
-                # packed symbols, bit24 = two symbols, bits25..31 = first
-                # symbol bits (tail validation).  Keeping consumed bits in
-                # the low byte keeps the table-load -> shift critical path at
-                # one AND.
                 ent = total | (sym1 << 8) | (sym2 << 16) | (1 << 24) | (len1 << 25)
             else:
                 ent = len1 | (sym1 << 8) | (len1 << 25)
+            # split layout: bits byte = consumed (0 slow), syms u32:
+            # bytes0..1 = symbols, bit16 = two symbols, bits17-21 = first_len
+            fast_bits.append(len1 + len2 if len2 else len1)
+            if len2:
+                ent = sym1 | (sym2 << 8) | (1 << 16) | (len1 << 17)
+            else:
+                ent = sym1 | (len1 << 17)
         fast += struct.pack("<I", ent)
+    assert len(fast_bits) == (1 << FAST_BITS)
     # Canonical long-code decoder metadata: per length 1..30 record
     # [u32 first_code, u16 count, u16 first_index] (8 bytes); sorted symbol
     # list (257 bytes, EOS is last at index 256).
@@ -208,13 +213,13 @@ def parse_huff():
             fidx = 0
         meta += struct.pack("<IHH", first, count, fidx)
     assert len(sorted_syms) == 257 and sorted_syms[256] == 0
-    return bytes(sym_bytes), bytes(len_bytes), bytes(enc_bytes), bytes(pair_bytes), bytes(fast), bytes(meta), bytes(sorted_syms)
+    return bytes(sym_bytes), bytes(len_bytes), bytes(enc_bytes), bytes(pair_bytes), bytes(fast), bytes(fast_bits), bytes(meta), bytes(sorted_syms)
 
 
 def main():
     data, meta = parse_static()
     exact_slots, name_slots = build_static_slots(data, meta)
-    sym, symlen, enc, pair, fast, long_meta, long_syms = parse_huff()
+    sym, symlen, enc, pair, fast, fast_bits, long_meta, long_syms = parse_huff()
     header = b"""(anl 1
   (module anhttp2.tables)
 
@@ -262,10 +267,15 @@ def main():
     (return """
     body += lit(symlen) + b"))\n\n"
     body += b"""  (fn huff_fast
-    (doc "Huffman 14-bit decode table: 16384 x u32 LE entries; low byte = bits consumed (0 = long prefix), byte1..2 = packed symbols, bit24 = two symbols, bits25..31 = first symbol bits.")
+    (doc "Huffman 14-bit decode symbol table: 16384 x u32 LE entries; bytes0..1 = packed symbols, bit16 = two symbols, bits17..21 = first symbol bits.")
     (params) (ret string) (effects)
     (return """
     body += lit(fast) + b"))\n\n"
+    body += b"""  (fn huff_fast_bits
+    (doc "Huffman 14-bit decode consumed-bit table: 16384 bytes (0 = long prefix).")
+    (params) (ret string) (effects)
+    (return """
+    body += lit(fast_bits) + b"))\n\n"
     body += b"""  (fn huff_long_meta
     (doc "Canonical long-code metadata for lengths 0..31: 8 bytes per length [u32 first_code, u16 count, u16 first_index].")
     (params) (ret string) (effects)
@@ -277,7 +287,7 @@ def main():
     (return """
     body += lit(long_syms) + b"))\n)\n"
     (ROOT / "src" / "tables.anl").write_bytes(body)
-    print("wrote src/tables.anl", len(data), len(meta), len(sym), len(symlen), len(enc), len(pair), len(fast), len(long_meta), len(long_syms))
+    print("wrote src/tables.anl", len(data), len(meta), len(sym), len(symlen), len(enc), len(pair), len(fast), len(fast_bits), len(long_meta), len(long_syms))
 
 
 if __name__ == "__main__":
