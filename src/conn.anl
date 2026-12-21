@@ -21,7 +21,7 @@
           ev_stream_error
           st_idle st_reserved_local st_reserved_remote st_open
           st_half_closed_local st_half_closed_remote st_closed
-          feed_result frame_view hpack_result
+          feed_result frame_view hpack_result int_result
           be16 be24 be32 be64 udiv urem
           handle_to_lo handle_to_hi handle_from
           hdr_count hdr_name hdr_value
@@ -32,7 +32,7 @@
     (only hpack_dec_new hpack_dec_free hpack_dec_decode hpack_dec_decode_into
           hpack_dec_set_max_table_size hpack_dec_set_max_header_list_size
           hpack_dec_enable_meta hpack_dec_store_view hpack_dec_release_pins
-          hpack_dec_take_prevalid))
+          hpack_dec_take_prevalid hpack_dec_cache_hit))
   (import "http.anl"
     (only http_validate_request_lazy http_validate_response_lazy
           http_validate_trailer_lazy http_content_length_lazy))
@@ -213,7 +213,7 @@
     (let streams (vec.new_u32 (const u64 48)))
     (let events (vec.new_u32 (const u64 128)))
     (let hdrs (vec.new_u32 (const u64 64)))
-    (let blockbuf (vec.new_u32 (const u64 64)))
+    (let blockbuf (bytes.new (const u64 256)))
     (let settings (vec.new_u32 (const u64 32)))
     (let spans (vec.new_u32 (const u64 64)))
     (call cset_handle h (const u64 24) streams)
@@ -313,7 +313,7 @@
     (vec.free_u32 (call cget_handle h (const u64 24)))
     (vec.free_u32 (call cget_handle h (const u64 26)))
     (vec.free_u32 (call cget_handle h (const u64 28)))
-    (vec.free_u32 (call cget_handle h (const u64 30)))
+    (bytes.free (call cget_handle h (const u64 30)))
     (vec.free_u32 (call cget_handle h (const u64 34)))
     (vec.free_u32 (call cget_handle h (const u64 36)))
     (bytes.free (call cget_handle h (const u64 40)))
@@ -916,6 +916,58 @@
   ;; Header block completion
   ;; ------------------------------------------------------------------
 
+  (fn conn_validate_lazy
+    (inline)
+    (params (h i64) (dec i64) (body string) (hv i64) (hstart u64) (ovh i64)
+            (is_req bool) (meta u64) (bh0 i64) (hbase u64))
+    (ret int_result)
+    (effects alloc)
+    (let hv49 (cast wrap u64 (call cget h (const u64 49))))
+    (let memo (const i64 -2))
+    (if (and is_req (and (call hpack_dec_cache_hit dec) (eq hv49 (add meta (const u64 1)))))
+      (do (set memo (call handle_from (call cget h (const u64 50)) (call cget h (const u64 51)))))
+      (do (call cset h (const u64 49) (const u32 0))))
+    (if (ne memo (const i64 -2))
+      (do
+        (return (make int_result
+                  (field status (const i64 0))
+                  (field err memo)
+                  (field value (const u64 0))
+                  (field pos (const u64 0)))))
+      (do))
+    (let vres (const i64 0))
+    (let clv (cast wrap i64 (const i64 -1)))
+    (let npv (if is_req (call hpack_dec_take_prevalid dec) (const bool false)))
+    (let seglen (if is_req (sub (bytes.len bh0) hbase) (const u64 0)))
+    (let segv (if is_req (bytes.slice_to_string_unchecked bh0 hbase seglen) ""))
+    (let dynv (call hpack_dec_store_view dec))
+    (if is_req
+      (do
+        (let vinfo (call http_validate_request_lazy body hv dynv hstart ovh npv segv seglen))
+        (set vres (get vinfo status))
+        (set clv (get vinfo err))
+        (drop vinfo))
+      (do
+        (if (eq (band meta (const u64 2)) (const u64 2))
+          (do (set vres (call http_validate_trailer_lazy body hv dynv hstart ovh)))
+          (do (set vres (call http_validate_response_lazy body hv dynv hstart ovh))))))
+    (drop dynv)
+    (drop segv)
+    (if (eq vres (const i64 0))
+      (do
+        (if is_req
+          (do
+            (call cset h (const u64 49) (cast wrap u32 (add meta (const u64 1))))
+            (call cset h (const u64 50) (call handle_to_lo clv))
+            (call cset h (const u64 51) (call handle_to_hi clv)))
+          (do)))
+      (do))
+    (return (make int_result
+              (field status vres)
+              (field err clv)
+              (field value (const u64 0))
+              (field pos (const u64 0)))))
+
   (fn conn_decode_block
     (doc "Decode a complete header block, validate semantics and emit the header/push event. Returns a connection error code or 0.")
     (params (h i64) (block string) (target u64) (ev_stream u64)
@@ -951,24 +1003,10 @@
     ;; comment above: if hp_status error branch returns; otherwise continue
     (if (ne (band meta (const u64 1)) (const u64 0))
       (do (drop body) (return (const u64 0))) (do))
-    (let vres (const i64 0))
-    (let clv (cast wrap i64 (const i64 -1)))
-    (let npv (if is_req (call hpack_dec_take_prevalid dec) (const bool false)))
-    (let seglen (if is_req (sub (bytes.len bh0) hbase) (const u64 0)))
-    (let segv (if is_req (bytes.slice_to_string_unchecked bh0 hbase seglen) ""))
-    (let dynv (call hpack_dec_store_view dec))
-    (if is_req
-      (do
-        (let vinfo (call http_validate_request_lazy body hv dynv hstart ovh npv segv seglen))
-        (set vres (get vinfo status))
-        (set clv (get vinfo err))
-        (drop vinfo))
-      (do
-        (if (eq (band meta (const u64 2)) (const u64 2))
-          (do (set vres (call http_validate_trailer_lazy body hv dynv hstart ovh)))
-          (do (set vres (call http_validate_response_lazy body hv dynv hstart ovh))))))
-    (drop dynv)
-    (drop segv)
+    (let vinfo (call conn_validate_lazy h dec body hv hstart ovh is_req meta bh0 hbase))
+    (let vres (get vinfo status))
+    (let clv (get vinfo err))
+    (drop vinfo)
     (if (ne vres (const i64 0))
       (do
         (drop body)
@@ -1502,10 +1540,8 @@
     (let bb (call cget_handle h (const u64 30)))
     (if (gt dlen (const u64 0))
       (do
-        (let frag (str.slice_unchecked work doff (add doff dlen)))
-        (let ok (vec.append_str_u32 bb frag))
-        (drop ok)
-        (drop frag))
+        (let ok (bytes.append_range bb work doff (add doff dlen)))
+        (drop ok))
       (do))
     (return (const unit)))
 
@@ -1533,7 +1569,8 @@
       (do))
     ;; Store pending header block metadata and accumulate the fragment.
     (let bb (call cget_handle h (const u64 30)))
-    (vec.clear_u32 bb)
+    (let trb0 (bytes.truncate bb (const u64 0)))
+    (drop trb0)
     (call cset h (const u64 16) (cast wrap u32 id))
     (call cset h (const u64 17) (cast wrap u32 flags))
     (call cset h (const u64 18) (const u32 1))
@@ -1569,7 +1606,8 @@
         (return r))
       (do))
     (let bb (call cget_handle h (const u64 30)))
-    (vec.clear_u32 bb)
+    (let trb0 (bytes.truncate bb (const u64 0)))
+    (drop trb0)
     (call cset h (const u64 16) (cast wrap u32 id))
     (call cset h (const u64 17) (cast wrap u32 flags))
     (call cset h (const u64 18) (const u32 2))
@@ -1592,7 +1630,7 @@
     (drop internal)
     (call conn_block_append h work doff dlen)
     (let bb (call cget_handle h (const u64 30)))
-    (if (gt (vec.len_u32 bb) (const u64 1048576))
+    (if (gt (bytes.len bb) (const u64 1048576))
       (do (drop fv) (return (call err_enhance_your_calm))) (do))
     (let end_headers (ne (band flags (call flag_end_headers)) (const u64 0)))
     (if (not end_headers)
@@ -1602,20 +1640,18 @@
     (let ptype (cast wrap u64 (call cget h (const u64 18))))
     (let pprom (cast wrap u64 (call cget h (const u64 19))))
     (let pmeta (cast wrap u64 (call cget h (const u64 20))))
-    (let block (vec.slice_to_string_u32 bb (const u64 0) (vec.len_u32 bb)))
-    (vec.clear_u32 bb)
+    (let block (bytes.as_string bb (const u64 0) (bytes.len bb)))
     (let cf (call cget h (const u64 1)))
     (call cset h (const u64 1) (band cf (const u32 4294967279)))
     (drop fv)
+    (let rcode (const u64 0))
     (if (eq ptype (const u64 1))
-      (do
-        (let r1 (call conn_decode_block h block pstream pstream (const u64 0) praw pmeta))
-        (drop block)
-        (return r1))
-      (do
-        (let r2 (call conn_decode_block h block pprom pstream pprom praw pmeta))
-        (drop block)
-        (return r2))))
+      (do (set rcode (call conn_decode_block h block pstream pstream (const u64 0) praw pmeta)))
+      (do (set rcode (call conn_decode_block h block pprom pstream pprom praw pmeta))))
+    (let trb2 (bytes.truncate bb (const u64 0)))
+    (drop trb2)
+    (drop block)
+    (return rcode))
 
   (fn conn_process_unknown
     (params (h i64) (fv frame_view) (work string) (internal bool))
