@@ -39,7 +39,7 @@ LIBSRC := src/capi.anl src/model.anl src/tables.anl src/huffman.anl \
 
 .PHONY: all prepare check build build-baseline build-diff build-bench \
         test diff-test split-test bench lib capi-smoke capi-test \
-        capi-driver-test capi-leak-test bench-capi clean
+        capi-driver-test capi-feature-test capi-leak-test bench-capi clean
 
 all: build
 
@@ -105,7 +105,7 @@ $(BUILD)/libanhttp2.so: $(LIBSRC) include/anhttp2.h | prepare
 capi-smoke: build lib
 	python3 tests/capi_smoke.py
 
-capi-test: capi-smoke capi-driver-test capi-leak-test
+capi-test: capi-smoke capi-driver-test capi-feature-test capi-leak-test
 	@if command -v $(CC) >/dev/null 2>&1; then \
 		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_c_smoke.c \
 			-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_c_smoke && \
@@ -123,6 +123,17 @@ capi-driver-test: lib
 		./$(BUILD)/capi_c_driver_smoke; \
 	else \
 		echo "capi-driver-test: C compiler '$(CC)' not found; skipped C driver smoke"; \
+	fi
+
+capi-feature-test: lib
+	python3 tests/capi_feature_smoke.py
+	@if command -v $(CC) >/dev/null 2>&1; then \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+			tests/capi_c_feature_smoke.c -L$(BUILD) -lanhttp2 \
+			-Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_c_feature_smoke && \
+		./$(BUILD)/capi_c_feature_smoke; \
+	else \
+		echo "capi-feature-test: C compiler '$(CC)' not found; skipped C smoke"; \
 	fi
 
 capi-leak-test: lib

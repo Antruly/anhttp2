@@ -333,6 +333,21 @@
         (set i (add i (const u64 1)))))
     (return (cast wrap i64 acc)))
 
+  (fn span_token_valid
+    (inline)
+    (params (s string) (off u64) (len u64))
+    (ret bool)
+    (effects alloc)
+    (if (eq len (const u64 0)) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (while (lt i len)
+      (do
+        (let c (cast wrap u32 (str.byte_at_unchecked s (add off i))))
+        (if (not (call is_tchar c))
+          (do (return (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (return (const bool true)))
+
   (fn span_status_valid
     (inline)
     (params (s string) (off u64) (len u64))
@@ -542,6 +557,8 @@
           (do))
         (if (and (eq nlen (const u64 9)) (call span_eq_lit body noff nlen ":protocol"))
           (do
+            (if (not (call span_token_valid body voff vlen))
+              (do (return (const u32 1))) (do))
             (return (bor base (shl (const u32 5) (const u32 3)))))
           (do))
         (return (const u32 1)))
@@ -639,6 +656,8 @@
           (do))
         (if (and (eq nlen (const u64 9)) (call span_eq_lit body noff nlen ":protocol"))
           (do
+            (if (not (call span_token_valid body voff vlen))
+              (do (return (const u32 1))) (do))
             (return (bor base (shl (const u32 5) (const u32 3)))))
           (do))
         (return (const u32 1)))
@@ -711,7 +730,7 @@
               (do
                 (if (not connect_protocol) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
                 (if (eq (band seen fl) fl) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
-                (if (eq vlen (const u64 0)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
+                (if (not (call span_token_valid body voff vlen)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
                 (set seen (bor seen fl)))
               (do
                 (if (ne (band seen fl) (const u64 0)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
@@ -797,7 +816,7 @@
 
   (fn http_validate_request_lazy
     (params (body string) (spans i64) (dyn string) (start u64) (ovh i64)
-            (need_pv bool) (segv string) (seglen u64))
+            (need_pv bool) (segv string) (seglen u64) (connect_protocol bool))
     (ret int_result)
     (effects alloc)
     (let cnt (shr (vec.len_u32 spans) (const u64 2)))
@@ -843,11 +862,11 @@
         (let mw (unsafe (ptr.load (ptr.offset sp (cast wrap i64 (add boff (const u64 8)))))))
         (let src (const u32 0))
         (let loc (const u64 0))
+        (let lw0 (unsafe (ptr.load (ptr.offset sp (cast wrap i64 (add boff (const u64 4)))))))
+        (set src (shr lw0 (const u32 30)))
+        (set loc (cast wrap u64 (band lw0 (const u32 1073741823))))
         (if (eq mw (const u32 0))
           (do
-            (let lw0 (unsafe (ptr.load (ptr.offset sp (cast wrap i64 (add boff (const u64 4)))))))
-            (set src (shr lw0 (const u32 30)))
-            (set loc (cast wrap u64 (band lw0 (const u32 1073741823))))
             (set mw (call http_classify_prevalid body loc nlen (add loc nlen) vlen)))
           (do))
         (if (eq (band mw (const u32 2)) (const u32 0))
@@ -859,11 +878,19 @@
             (let kind (cast wrap u64 (band (shr mw (const u32 3)) (const u32 7))))
             (if (or (eq kind (const u64 0)) (gt kind (const u64 5)))
               (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
-            (if (eq kind (const u64 5))
-              (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
             (let fl (shl (const u64 1) (sub kind (const u64 1))))
             (if (ne (band seen fl) (const u64 0))
               (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
+            (if (eq kind (const u64 5))
+              (do
+                (if (not connect_protocol)
+                  (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0)))))
+                  (do))
+                (let pview (if (eq src (const u32 0)) body (if (eq src (const u32 1)) staticd dyn)))
+                (if (not (call span_token_valid pview (add loc nlen) vlen))
+                  (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0)))))
+                  (do)))
+              (do))
             (if (and (eq kind (const u64 1)) (ne (band mw (const u32 64)) (const u32 0)))
               (do (set method_connect (const bool true))) (do))
             (if (and (eq kind (const u64 1)) (ne (band mw (const u32 128)) (const u32 0)))
@@ -969,7 +996,7 @@
               (do
                 (if (not connect_protocol) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
                 (if (eq (band seen fl) fl) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
-                (if (eq vlen (const u64 0)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
+                (if (not (call span_token_valid body voff vlen)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
                 (set seen (bor seen fl)))
               (do
                 (if (ne (band seen fl) (const u64 0)) (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0))))) (do))
@@ -1051,6 +1078,48 @@
           (do (return (make int_result (field status (const i64 1)) (field err (const i64 -1)) (field value (const u64 0)) (field pos (const u64 0)))))))
       (do))
     (return (make int_result (field status (const i64 0)) (field err clv) (field value (const u64 0)) (field pos (const u64 0)))))
+
+  ;; Validate a response header list.  Returns 0 on success, 1 on malformed.
+  (fn http_response_status_lazy
+    (doc "Return the :status value (100..999) from a lazy response header list, or 0 when absent.")
+    (params (body string) (spans i64) (dyn string) (start u64) (ovh i64))
+    (ret u64)
+    (effects alloc)
+    (let cnt (shr (vec.len_u32 spans) (const u64 2)))
+    (let staticd (call static_data))
+    (let i start)
+    (let res (const u64 0))
+    (while (and (eq res (const u64 0)) (lt i cnt))
+      (do
+        (let bpos (shl i (const u64 2)))
+        (let pw (vec.get_u32_unchecked spans bpos))
+        (let nlen (const u64 0))
+        (let vlen (const u64 0))
+        (if (eq (band pw (const u32 2147483648)) (const u32 0))
+          (do
+            (set nlen (cast wrap u64 (band pw (const u32 32767))))
+            (set vlen (cast wrap u64 (shr pw (const u32 15)))))
+          (do
+            (let ovi (cast wrap u64 (band pw (const u32 2147483647))))
+            (let ovp (shl ovi (const u64 1)))
+            (set nlen (cast wrap u64 (vec.get_u32_unchecked ovh ovp)))
+            (set vlen (cast wrap u64 (vec.get_u32_unchecked ovh (add ovp (const u64 1)))))))
+        (if (eq nlen (const u64 7))
+          (do
+            (let lw (vec.get_u32_unchecked spans (add bpos (const u64 1))))
+            (let src (shr lw (const u32 30)))
+            (let loc (cast wrap u64 (band lw (const u32 1073741823))))
+            (let sview (if (eq src (const u32 0)) body (if (eq src (const u32 1)) staticd dyn)))
+            (if (call span_eq_lit sview loc nlen ":status")
+              (do
+                (let sv (call span_parse_uint sview (add loc nlen) vlen))
+                (if (gt sv (const i64 0))
+                  (do (set res (cast wrap u64 sv)))
+                  (do)))
+              (do)))
+          (do))
+        (set i (add i (const u64 1)))))
+    (return res))
 
   ;; Validate a response header list.  Returns 0 on success, 1 on malformed.
   (fn http_validate_response_from

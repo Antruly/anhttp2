@@ -19,6 +19,10 @@
   (fn ft_goaway (params) (ret u64) (effects) (return (const u64 7)))
   (fn ft_window_update (params) (ret u64) (effects) (return (const u64 8)))
   (fn ft_continuation (params) (ret u64) (effects) (return (const u64 9)))
+  ;; RFC 7838 / RFC 8336 / RFC 9218 extension frame types.
+  (fn ft_altsvc (params) (ret u64) (effects) (return (const u64 10)))
+  (fn ft_origin (params) (ret u64) (effects) (return (const u64 12)))
+  (fn ft_priority_update (params) (ret u64) (effects) (return (const u64 16)))
 
   ;; flags (shared bit positions)
   (fn flag_end_stream (params) (ret u64) (effects) (return (const u64 1)))
@@ -96,6 +100,10 @@
   (fn ev_window_update (params) (ret i64) (effects) (return (const i64 9)))
   (fn ev_unknown (params) (ret i64) (effects) (return (const i64 10)))
   (fn ev_stream_error (params) (ret i64) (effects) (return (const i64 11)))
+  (fn ev_stream_close (params) (ret i64) (effects) (return (const i64 12)))
+  (fn ev_altsvc (params) (ret i64) (effects) (return (const i64 13)))
+  (fn ev_origin (params) (ret i64) (effects) (return (const i64 14)))
+  (fn ev_priority_update (params) (ret i64) (effects) (return (const i64 15)))
 
   ;; stream states (RFC 9113 5.1)
   (fn st_idle (params) (ret u64) (effects) (return (const u64 0)))

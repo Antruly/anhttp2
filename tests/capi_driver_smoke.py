@@ -270,14 +270,18 @@ class DriverCapi:
                     for j in range(cnt)]
             elif etype == 7:
                 ev["opaque"] = self.conn_event_ping_opaque(conn, i)
-            elif etype == 8:
+            elif etype in (8, 10, 13, 14, 15):
                 n = c_sz(0)
                 self.conn_event_data(conn, i, None, 0, ctypes.byref(n))
                 b = ctypes.create_string_buffer(n.value) if n.value else None
                 if n.value:
                     self.conn_event_data(conn, i, ctypes.cast(b, u8p),
                                          n.value, ctypes.byref(n))
-                ev["debug"] = b.raw[:n.value] if b is not None else b""
+                blob = b.raw[:n.value] if b is not None else b""
+                if etype == 8:
+                    ev["debug"] = blob
+                else:
+                    ev["data"] = blob
             evs.append(ev)
         return rc, consumed.value, errcode.value, streamid.value, evs
 

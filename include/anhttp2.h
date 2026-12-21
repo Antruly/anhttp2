@@ -344,8 +344,16 @@ typedef enum anhttp2_event_type {
     ANHTTP2_EV_GOAWAY = 8,
     ANHTTP2_EV_WINDOW_UPDATE = 9,
     ANHTTP2_EV_UNKNOWN = 10,
-    ANHTTP2_EV_STREAM_ERROR = 11
+    ANHTTP2_EV_STREAM_ERROR = 11,
+    ANHTTP2_EV_STREAM_CLOSE = 12,
+    ANHTTP2_EV_ALTSVC = 13,
+    ANHTTP2_EV_ORIGIN = 14,
+    ANHTTP2_EV_PRIORITY_UPDATE = 15
 } anhttp2_event_type;
+
+enum anhttp2_conn_options {
+    ANHTTP2_OPT_STREAM_CLOSE_EVENTS = 1u << 0
+};
 
 typedef enum anhttp2_stream_state {
     ANHTTP2_ST_IDLE = 0,
@@ -380,6 +388,8 @@ anhttp2_conn anhttp2_conn_new(uint64_t role, uint64_t max_frame_size,
                               uint64_t max_header_list_size,
                               uint64_t max_concurrent_streams,
                               uint64_t initial_window_size);
+int64_t anhttp2_conn_set_local_setting(anhttp2_conn conn, uint64_t id,
+                                       uint64_t value);
 void anhttp2_conn_free(anhttp2_conn conn);
 int64_t anhttp2_conn_set_local_settings(anhttp2_conn conn,
                                         uint64_t max_frame_size,
@@ -413,6 +423,12 @@ uint64_t anhttp2_conn_event_setting_id(anhttp2_conn conn, size_t i, size_t j);
 uint64_t anhttp2_conn_event_setting_value(anhttp2_conn conn, size_t i,
                                           size_t j);
 uint64_t anhttp2_conn_event_ping_opaque(anhttp2_conn conn, size_t i);
+uint64_t anhttp2_conn_event_stream_user_data(anhttp2_conn conn, size_t i);
+int64_t anhttp2_conn_set_options(anhttp2_conn conn, uint64_t flags);
+uint64_t anhttp2_conn_get_options(anhttp2_conn conn);
+int64_t anhttp2_conn_stream_set_user_data(anhttp2_conn conn, uint64_t stream_id,
+                                          uint64_t user_data);
+uint64_t anhttp2_conn_stream_user_data(anhttp2_conn conn, uint64_t stream_id);
 
 int64_t anhttp2_conn_stream_state(anhttp2_conn conn, uint64_t stream_id);
 int64_t anhttp2_conn_peer_window(anhttp2_conn conn, uint64_t stream_id);
@@ -451,7 +467,9 @@ enum anhttp2_conn_state_flags {
     ANHTTP2_CONN_PEER_SETTINGS_RECEIVED = 1u << 4,
     ANHTTP2_CONN_GOAWAY_SENT = 1u << 5,
     ANHTTP2_CONN_GOAWAY_RECEIVED = 1u << 6,
-    ANHTTP2_CONN_ERROR = 1u << 7
+    ANHTTP2_CONN_ERROR = 1u << 7,
+    ANHTTP2_CONN_SHUTDOWN_NOTICE = 1u << 8,
+    ANHTTP2_CONN_SETTINGS_TIMEOUT = 1u << 9
 };
 
 /* Local/peer settings values; ids follow RFC 9113 SETTINGS_* (1..6, 8, 9). */
@@ -510,6 +528,50 @@ int64_t anhttp2_conn_submit_response(anhttp2_conn conn, uint64_t stream_id,
 int64_t anhttp2_conn_submit_data(anhttp2_conn conn, uint64_t stream_id,
                                  const uint8_t *data, size_t len,
                                  bool end_stream);
+int64_t anhttp2_conn_submit_data_padded(anhttp2_conn conn, uint64_t stream_id,
+                                        const uint8_t *data, size_t len,
+                                        bool end_stream, bool padded,
+                                        uint64_t pad_len);
+int64_t anhttp2_conn_submit_headers_padded(anhttp2_conn conn,
+                                           uint64_t stream_id,
+                                           const anhttp2_header *headers,
+                                           size_t count, bool end_stream,
+                                           bool padded, uint64_t pad_len);
+int64_t anhttp2_conn_submit_push_promise(anhttp2_conn conn,
+                                         uint64_t parent_stream_id,
+                                         const anhttp2_header *headers,
+                                         size_t count,
+                                         uint64_t *promised_stream_id_out);
+int64_t anhttp2_conn_submit_shutdown_notice(anhttp2_conn conn);
+uint64_t anhttp2_conn_active_streams(anhttp2_conn conn);
+int64_t anhttp2_conn_drain_complete(anhttp2_conn conn);
+uint64_t anhttp2_conn_last_stream_id_processed(anhttp2_conn conn);
+int64_t anhttp2_conn_set_settings_timeout(anhttp2_conn conn,
+                                          uint64_t timeout_ms);
+uint64_t anhttp2_conn_get_settings_timeout(anhttp2_conn conn);
+int64_t anhttp2_conn_set_clock_ms(anhttp2_conn conn, uint64_t now_ms);
+int64_t anhttp2_conn_check_settings_timeout(anhttp2_conn conn,
+                                            uint64_t now_ms);
+
+/* Extension frames: ALTSVC (0x0a), ORIGIN (0x0c), PRIORITY_UPDATE (0x10). */
+typedef struct anhttp2_origin {
+    const uint8_t *data;
+    size_t len;
+} anhttp2_origin;
+
+int64_t anhttp2_conn_submit_altsvc(anhttp2_conn conn, uint64_t stream_id,
+                                   const uint8_t *origin, size_t origin_len,
+                                   const uint8_t *altsvc, size_t altsvc_len);
+int64_t anhttp2_conn_submit_origin(anhttp2_conn conn,
+                                   const anhttp2_origin *origins,
+                                   size_t count);
+int64_t anhttp2_conn_submit_priority_update(anhttp2_conn conn,
+                                            uint64_t element_stream_id,
+                                            const uint8_t *priority,
+                                            size_t priority_len);
+int64_t anhttp2_priority_parse(const uint8_t *value, size_t len,
+                               uint32_t *urgency_out,
+                               uint32_t *incremental_out);
 
 /* Drain queued outgoing bytes (partial poll advances the queue). */
 int64_t anhttp2_conn_poll(anhttp2_conn conn, uint8_t *out, size_t cap,

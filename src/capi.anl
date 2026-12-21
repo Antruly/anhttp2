@@ -12,7 +12,7 @@
           feed_ok feed_more feed_conn_error
           ev_data ev_headers ev_priority ev_rst_stream ev_settings
           ev_push_promise ev_ping ev_goaway ev_window_update ev_unknown
-          ev_stream_error
+          ev_stream_error ev_stream_close
           max_window_size max_frame_size_min max_frame_size_max
           conn_preface
           flag_ack flag_end_stream
@@ -39,13 +39,16 @@
   (import "conn.anl"
     (only conn_new_ex conn_free conn_set_local_settings conn_feed
           conn_ev_count conn_ev_type conn_ev_stream conn_ev_flags conn_ev_len
-          conn_ev_aux1 conn_ev_aux2 conn_ev_aux3 conn_ev_data
+          conn_ev_aux1 conn_ev_aux2 conn_ev_aux3 conn_ev_aux4 conn_ev_data
           conn_ev_hdr_count conn_ev_hdr_name conn_ev_hdr_value
           conn_ev_setting_count conn_ev_setting_id conn_ev_setting_value
           conn_stream_state conn_peer_window conn_begin_stream
           conn_window_update_local
           conn_driver_ensure_encoder conn_driver_set_local_settings_ex
           conn_driver_set_auto_flags conn_driver_get_auto_flags
+          conn_set_options conn_get_options
+          conn_stream_set_user_data conn_stream_user_data
+          conn_driver_set_local_setting_value
           conn_driver_state_flags conn_driver_local_setting
           conn_driver_peer_setting conn_driver_error_code
           conn_driver_last_error conn_driver_set_last_error
@@ -53,7 +56,10 @@
           conn_driver_local_window conn_driver_outq_handle
           conn_driver_outq_offset conn_driver_outgoing_len
           conn_driver_advance_out conn_driver_check_headers_target
-          conn_driver_enqueue_headers conn_driver_submit_data_owned
+          conn_driver_enqueue_headers conn_driver_enqueue_headers_ex
+          conn_driver_submit_data_owned conn_driver_submit_data_owned_ex
+          conn_begin_push_stream conn_driver_enqueue_push_promise
+          conn_driver_submit_extension_payload
           conn_driver_submit_rst conn_driver_submit_goaway
           conn_driver_submit_ping conn_driver_submit_priority
           conn_driver_submit_window_update conn_driver_submit_settings_payload
@@ -62,7 +68,18 @@
           conn_driver_auto_wu_stream conn_driver_auto_wu_conn
           conn_driver_auto_goaway conn_driver_purge_stream
           conn_driver_queue_preface conn_driver_start
-          conn_driver_flush))
+          conn_driver_flush conn_driver_submit_shutdown_notice
+          conn_driver_active_streams conn_driver_drain_complete
+          conn_driver_last_processed_stream
+          conn_driver_set_settings_timeout conn_driver_get_settings_timeout
+          conn_driver_set_clock_ms conn_driver_check_settings_timeout
+          conn_driver_role))
+
+  (type struct prio_parse_res
+    (field ok bool)
+    (field pos u64)
+    (field urg u32)
+    (field inc u32))
 
   ;; ------------------------------------------------------------------
   ;; Return codes (kept in sync with include/anhttp2.h)
@@ -2305,6 +2322,73 @@
       (do))
     (return (call conn_stream_state ih stream)))
 
+  (fn anhttp2_conn_event_stream_user_data
+    (doc "Opaque user_data recorded on the stream at close (STREAM_CLOSE events), else 0.")
+    (params (conn i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (not (call conn_ev_ok conn i))
+      (do (return (const u64 0))) (do))
+    (return (call conn_ev_aux4 (call cw_get_inner conn) i)))
+
+  (fn anhttp2_conn_set_options
+    (doc "Set connection option flags (ANHTTP2_OPT_*); bit 0 enables STREAM_CLOSE events.")
+    (params (conn i64) (flags u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (call conn_set_options ih flags)
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_get_options
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call conn_get_options ih)))
+
+  (fn anhttp2_conn_stream_set_user_data
+    (doc "Attach an opaque 64-bit user_data value to an active stream.")
+    (params (conn i64) (stream u64) (user_data u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (call conn_stream_set_user_data ih stream user_data)
+      (do (return (call rc_ok))) (do))
+    (return (call conn_driver_rc conn (call rc_http2 (cast wrap u64 (const i64 5))))))
+
+  (fn anhttp2_conn_stream_user_data
+    (params (conn i64) (stream u64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call conn_stream_user_data ih stream)))
+
+  (fn anhttp2_conn_set_local_setting
+    (doc "Validate and update one local SETTINGS id (1..6, 8, 9) without queuing a frame.")
+    (params (conn i64) (id u64) (value u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (let ec (call conn_driver_set_local_setting_value ih id value))
+    (if (ne ec (const u64 0))
+      (do (return (call conn_driver_rc conn (call rc_http2 ec)))) (do))
+    (return (call rc_ok)))
+
   (fn anhttp2_conn_peer_window
     (doc "Current send window for stream (0 = connection) in bytes.")
     (params (conn i64) (stream u64))
@@ -2500,9 +2584,40 @@
     (if (not bok) (do (return (const i64 -1))) (do))
     (return (cast wrap i64 btotal)))
 
+  (fn headers_has_name
+    (params (headers (rawptr u8)) (count u64) (lit string))
+    (ret bool)
+    (effects alloc)
+    (safety unsafe)
+    (let sz (call hpack_header_record_size))
+    (let ll (str.len lit))
+    (let i (const u64 0))
+    (let found (const bool false))
+    (while (and (not found) (lt i count))
+      (do
+        (let rec (mul i sz))
+        (let naddr (call raw_load_u64_at headers rec))
+        (let nlen (call raw_load_u64_at headers (add rec (const u64 8))))
+        (if (and (eq nlen ll) (ne naddr (const u64 0)))
+          (do
+            (let np (ptr.from_u64 u8 naddr))
+            (let k (const u64 0))
+            (let same (const bool true))
+            (while (and same (lt k ll))
+              (do
+                (let b1 (call raw_load_u8_at np k))
+                (let b2 (cast wrap u32 (str.byte_at_unchecked lit k)))
+                (if (ne b1 b2) (do (set same (const bool false))) (do))
+                (set k (add k (const u64 1)))))
+            (if same (do (set found (const bool true))) (do)))
+          (do))
+        (set i (add i (const u64 1)))))
+    (return found))
+
   (fn conn_submit_headers_impl
     (params (conn i64) (stream_id u64) (mode u64)
-            (headers (rawptr u8)) (count u64) (end_stream bool))
+            (headers (rawptr u8)) (count u64) (end_stream bool)
+            (padded bool) (pad_len u64))
     (ret i64)
     (effects alloc)
     (safety unsafe)
@@ -2531,6 +2646,29 @@
         (vec.free_u32 hsp)
         (vec.free_u32 hfl)
         (return (call conn_driver_rc conn (call rc_invalid_argument))))
+      (do))
+    (if padded
+      (do
+        (if (gt pad_len (const u64 255))
+          (do
+            (bytes.free hbb)
+            (vec.free_u32 hsp)
+            (vec.free_u32 hfl)
+            (return (call conn_driver_rc conn (call rc_http2 (const u64 1)))))
+          (do)))
+      (do))
+    ;; Extended CONNECT requires the peer to have advertised
+    ;; SETTINGS_ENABLE_CONNECT_PROTOCOL=1.
+    (if (eq mode (const u64 2))
+      (do
+        (if (and (call headers_has_name headers count ":protocol")
+                 (eq (call conn_driver_peer_setting ih (const u64 8)) (const u64 0)))
+          (do
+            (bytes.free hbb)
+            (vec.free_u32 hsp)
+            (vec.free_u32 hfl)
+            (return (call conn_driver_rc conn (call rc_http2 (const u64 1)))))
+          (do)))
       (do))
     (let tchk (call conn_driver_check_headers_target ih stream_id mode
                  (cast wrap u64 hls)))
@@ -2563,8 +2701,8 @@
         (return (call conn_driver_rc conn
                    (call rc_hpack_err (cast wrap u64 heerr)))))
       (do))
-    (let henq (call conn_driver_enqueue_headers ih stream_id mode
-                 end_stream hedata))
+    (let henq (call conn_driver_enqueue_headers_ex ih stream_id mode
+                 end_stream padded pad_len hedata))
     (drop hedata)
     (if (lt henq (const i64 0))
       (do (return (call conn_driver_rc conn henq))) (do))
@@ -2784,7 +2922,20 @@
     (safety unsafe)
     (export c)
     (let hres (call conn_submit_headers_impl conn stream_id (const u64 0)
-                  headers count end_stream))
+                  headers count end_stream (const bool false) (const u64 0)))
+    (if (lt hres (const i64 0)) (do (return hres)) (do))
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_submit_headers_padded
+    (doc "Submit a HEADERS block with optional PADDED flag and pad length (0..255).")
+    (params (conn i64) (stream_id u64) (headers (rawptr u8)) (count u64)
+            (end_stream bool) (padded bool) (pad_len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let hres (call conn_submit_headers_impl conn stream_id (const u64 0)
+                  headers count end_stream padded pad_len))
     (if (lt hres (const i64 0)) (do (return hres)) (do))
     (return (call rc_ok)))
 
@@ -2797,7 +2948,7 @@
     (safety unsafe)
     (export c)
     (let rres (call conn_submit_headers_impl conn (const u64 0) (const u64 2)
-                  headers count end_stream))
+                  headers count end_stream (const bool false) (const u64 0)))
     (if (lt rres (const i64 0)) (do (return rres)) (do))
     (if (not (ptr.is_null stream_id_out))
       (do (ptr.store stream_id_out (cast wrap u64 rres)))
@@ -2813,7 +2964,7 @@
     (safety unsafe)
     (export c)
     (let rres (call conn_submit_headers_impl conn stream_id (const u64 1)
-                  headers count end_stream))
+                  headers count end_stream (const bool false) (const u64 0)))
     (if (lt rres (const i64 0)) (do (return rres)) (do))
     (return (call rc_ok)))
 
@@ -2836,6 +2987,37 @@
     (if (le dhb (const i64 0))
       (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
     (let drc (call conn_driver_submit_data_owned ih stream_id dhb len end_stream))
+    (if (lt drc (const i64 0))
+      (do
+        (bytes.free dhb)
+        (call conn_driver_set_last_error ih drc)
+        (return drc))
+      (do))
+    (call conn_driver_set_last_error ih (const i64 0))
+    (return drc))
+
+  (fn anhttp2_conn_submit_data_padded
+    (doc "Queue DATA with optional PADDED flag and pad length (0..255); flow control accounts for pad byte plus padding.")
+    (params (conn i64) (stream_id u64) (data (rawptr u8)) (len u64)
+            (end_stream bool) (padded bool) (pad_len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (gt len (call max_input_len))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (and padded (gt pad_len (const u64 255)))
+      (do (return (call conn_driver_rc conn (call rc_http2 (const u64 1))))) (do))
+    (let dhb (bytes.new_from_raw data len))
+    (if (le dhb (const i64 0))
+      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let drc (call conn_driver_submit_data_owned_ex ih stream_id dhb len
+                 end_stream padded pad_len))
     (if (lt drc (const i64 0))
       (do
         (bytes.free dhb)
@@ -2988,4 +3170,536 @@
       (do (return (call rc_invalid_argument))) (do))
     (let arc (call conn_driver_submit_settings_ack ih))
     (return (call conn_driver_rc conn arc)))
+
+  ;; ------------------------------------------------------------------
+  ;; Full bidirectional feature surface: push, graceful shutdown,
+  ;; SETTINGS timeout, padded submission, extension frames and RFC 9218.
+  ;; ------------------------------------------------------------------
+
+  (fn anhttp2_conn_submit_push_promise
+    (doc "Server-only: allocate a promised stream, encode promised request headers and queue PUSH_PROMISE on parent_stream_id.")
+    (params (conn i64) (parent_stream_id u64) (headers (rawptr u8))
+            (count u64) (promised_stream_id_out (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (ne (call conn_driver_role ih) (call role_server))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (and (gt count (const u64 0)) (ptr.is_null headers))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (gt count (const u64 1048576))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (let hbb (bytes.new (add (const u64 256) (shl count (const u64 5)))))
+    (let hsp (vec.new_u32 (add (shl count (const u64 2)) (const u64 8))))
+    (let hfl (vec.new_u32 (add count (const u64 8))))
+    (if (or (le hbb (const i64 0))
+            (or (le hsp (const i64 0)) (le hfl (const i64 0))))
+      (do
+        (if (gt hbb (const i64 0)) (do (bytes.free hbb)) (do))
+        (if (gt hsp (const i64 0)) (do (vec.free_u32 hsp)) (do))
+        (if (gt hfl (const i64 0)) (do (vec.free_u32 hfl)) (do))
+        (return (call conn_driver_rc conn (call rc_no_memory))))
+      (do))
+    (let hls (call conn_headers_build_buffers headers count hbb hsp hfl))
+    (if (lt hls (const i64 0))
+      (do
+        (bytes.free hbb)
+        (vec.free_u32 hsp)
+        (vec.free_u32 hfl)
+        (return (call conn_driver_rc conn (call rc_invalid_argument))))
+      (do))
+    (let tchk (call conn_driver_check_headers_target ih parent_stream_id
+                 (const u64 1) (cast wrap u64 hls)))
+    (if (ne tchk (const i64 0))
+      (do
+        (bytes.free hbb)
+        (vec.free_u32 hsp)
+        (vec.free_u32 hfl)
+        (return (call conn_driver_rc conn tchk)))
+      (do))
+    (let henc (call conn_driver_ensure_encoder ih))
+    (if (le henc (const i64 0))
+      (do
+        (bytes.free hbb)
+        (vec.free_u32 hsp)
+        (vec.free_u32 hfl)
+        (return (call conn_driver_rc conn (call rc_no_memory))))
+      (do))
+    (let hbody (bytes.as_string hbb (const u64 0) (bytes.len hbb)))
+    (let her (call hpack_enc_encode_flags henc hbody hsp hfl))
+    (let heok (get her ok))
+    (let hedata (get her data))
+    (let heerr (get her err))
+    (drop her)
+    (bytes.free hbb)
+    (vec.free_u32 hsp)
+    (vec.free_u32 hfl)
+    (if (not heok)
+      (do
+        (return (call conn_driver_rc conn
+                   (call rc_hpack_err (cast wrap u64 heerr)))))
+      (do))
+    (let promised (call conn_begin_push_stream ih parent_stream_id))
+    (if (eq promised (const u64 0))
+      (do
+        (drop hedata)
+        (return (call conn_driver_rc conn (call rc_http2 (const u64 7)))))
+      (do))
+    (let enq (call conn_driver_enqueue_push_promise ih parent_stream_id
+                 promised hedata))
+    (drop hedata)
+    (if (lt enq (const i64 0))
+      (do (return (call conn_driver_rc conn enq))) (do))
+    (if (not (ptr.is_null promised_stream_id_out))
+      (do (ptr.store promised_stream_id_out promised)) (do))
+    (call conn_driver_set_last_error ih (const i64 0))
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_submit_shutdown_notice
+    (doc "Queue the first graceful-shutdown GOAWAY(last_stream_id=2^31-1, NO_ERROR) and stop opening new local streams.")
+    (params (conn i64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (let src (call conn_driver_submit_shutdown_notice ih))
+    (return (call conn_driver_rc conn src)))
+
+  (fn anhttp2_conn_active_streams
+    (doc "Number of active streams currently tracked by the connection.")
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call conn_driver_active_streams ih)))
+
+  (fn anhttp2_conn_drain_complete
+    (doc "1 when a GOAWAY was sent and no active streams remain, 0 otherwise, -1 invalid handle.")
+    (params (conn i64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const i64 -1))) (do))
+    (if (call conn_driver_drain_complete ih)
+      (do (return (const i64 1))) (do))
+    (return (const i64 0)))
+
+  (fn anhttp2_conn_last_stream_id_processed
+    (doc "Highest peer-initiated stream id processed so far (for GOAWAY last_stream_id).")
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call conn_driver_last_processed_stream ih)))
+
+  (fn anhttp2_conn_set_settings_timeout
+    (doc "Arm a SETTINGS ACK timeout in milliseconds (0 disables); call anhttp2_conn_set_clock_ms to supply time.")
+    (params (conn i64) (timeout_ms u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (call conn_driver_set_settings_timeout ih timeout_ms)
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_get_settings_timeout
+    (params (conn i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0)) (do (return (const u64 0))) (do))
+    (return (call conn_driver_get_settings_timeout ih)))
+
+  (fn anhttp2_conn_set_clock_ms
+    (doc "Set the sans-IO monotonic clock value in milliseconds used to timestamp outgoing SETTINGS.")
+    (params (conn i64) (now_ms u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (call conn_driver_set_clock_ms ih now_ms)
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_check_settings_timeout
+    (doc "Check unacknowledged SETTINGS against the configured timeout; returns 1 and queues GOAWAY(SETTINGS_TIMEOUT) on expiry, 0 otherwise.")
+    (params (conn i64) (now_ms u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (return (call conn_driver_check_settings_timeout ih now_ms)))
+
+  (fn capi_append_be16
+    (params (b i64) (v u64))
+    (ret bool)
+    (effects alloc)
+    (let a (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let c (bytes.append_u8 b (cast wrap u32 (band v (const u64 255)))))
+    (return (and a c)))
+
+  (fn capi_append_be32
+    (params (b i64) (v u64))
+    (ret bool)
+    (effects alloc)
+    (let a (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (let c (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (let d (bytes.append_u8 b (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (let e (bytes.append_u8 b (cast wrap u32 (band v (const u64 255)))))
+    (return (and a (and c (and d e)))))
+
+  (fn anhttp2_conn_submit_altsvc
+    (doc "Server-only: queue an ALTSVC frame (type 0x0a) with origin and alt-svc fields.")
+    (params (conn i64) (stream_id u64) (origin (rawptr u8)) (origin_len u64)
+            (altsvc (rawptr u8)) (altsvc_len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (ne (call conn_driver_role ih) (call role_server))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (not (call raw_arg_ok origin origin_len))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (not (call raw_arg_ok altsvc altsvc_len))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (or (gt origin_len (const u64 65535))
+            (eq altsvc_len (const u64 0)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (and (eq stream_id (const u64 0)) (eq origin_len (const u64 0)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (and (ne stream_id (const u64 0)) (ne origin_len (const u64 0)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (let pb (bytes.new (add (add origin_len altsvc_len) (const u64 16))))
+    (if (le pb (const i64 0))
+      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let ok (call capi_append_be16 pb origin_len))
+    (if (and ok (gt origin_len (const u64 0)))
+      (do (set ok (bytes.append_raw pb origin origin_len))) (do))
+    (if (and ok (gt altsvc_len (const u64 0)))
+      (do (set ok (bytes.append_raw pb altsvc altsvc_len))) (do))
+    (if (not ok)
+      (do (bytes.free pb)
+          (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let pview (bytes.as_string pb (const u64 0) (bytes.len pb)))
+    (let rc (call conn_driver_submit_extension_payload ih (const u64 10)
+                stream_id pview))
+    (bytes.free pb)
+    (return (call conn_driver_rc conn rc)))
+
+  (fn anhttp2_conn_submit_origin
+    (doc "Server-only: queue an ORIGIN frame (type 0x0c) from an array of origin spans.")
+    (params (conn i64) (origins (rawptr u8)) (count u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (ne (call conn_driver_role ih) (call role_server))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (or (eq count (const u64 0)) (gt count (const u64 65535)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (ptr.is_null origins)
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (let total (const u64 0))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i count))
+      (do
+        (let rec (mul i (const u64 16)))
+        (let daddr (call raw_load_u64_at origins rec))
+        (let dlen (call raw_load_u64_at origins (add rec (const u64 8))))
+        (if (or (gt dlen (const u64 65535))
+                (and (ne dlen (const u64 0)) (eq daddr (const u64 0))))
+          (do (set ok (const bool false)))
+          (do (set total (add total (add dlen (const u64 2))))))
+        (set i (add i (const u64 1)))))
+    (if (or (not ok) (gt total (call max_input_len)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (let pb (bytes.new (add total (const u64 32))))
+    (if (le pb (const i64 0))
+      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let j (const u64 0))
+    (let sok (const bool true))
+    (while (and sok (lt j count))
+      (do
+        (let rec2 (mul j (const u64 16)))
+        (let daddr2 (call raw_load_u64_at origins rec2))
+        (let dlen2 (call raw_load_u64_at origins (add rec2 (const u64 8))))
+        (set sok (call capi_append_be16 pb dlen2))
+        (if (and sok (gt dlen2 (const u64 0)))
+          (do
+            (let dp (ptr.from_u64 u8 daddr2))
+            (set sok (bytes.append_raw pb dp dlen2)))
+          (do))
+        (set j (add j (const u64 1)))))
+    (if (not sok)
+      (do (bytes.free pb)
+          (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let pview2 (bytes.as_string pb (const u64 0) (bytes.len pb)))
+    (let rc2 (call conn_driver_submit_extension_payload ih (const u64 12)
+                 (const u64 0) pview2))
+    (bytes.free pb)
+    (return (call conn_driver_rc conn rc2)))
+
+  (fn anhttp2_conn_submit_priority_update
+    (doc "Client-only RFC 9218 PRIORITY_UPDATE frame (type 0x10); no-op when peer did not enable NO_RFC7540_PRIORITIES.")
+    (params (conn i64) (element_stream_id u64) (priority (rawptr u8))
+            (priority_len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (ne (call conn_driver_role ih) (call role_client))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (or (eq element_stream_id (const u64 0))
+            (gt element_stream_id (call max_window_size)))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (not (call raw_arg_ok priority priority_len))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (gt priority_len (const u64 16380))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (if (eq (call conn_driver_peer_setting ih (const u64 9)) (const u64 0))
+      (do (return (call rc_ok))) (do))
+    (let pb (bytes.new (add priority_len (const u64 16))))
+    (if (le pb (const i64 0))
+      (do (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let ok (call capi_append_be32 pb element_stream_id))
+    (if (and ok (gt priority_len (const u64 0)))
+      (do
+        (let pp (ptr.from_u64 u8 (cast wrap u64 (unsafe (ptr.to_u64 priority)))))
+        (set ok (bytes.append_raw pb pp priority_len)))
+      (do))
+    (if (not ok)
+      (do (bytes.free pb)
+          (return (call conn_driver_rc conn (call rc_no_memory)))) (do))
+    (let pview (bytes.as_string pb (const u64 0) (bytes.len pb)))
+    (let rc (call conn_driver_submit_extension_payload ih (const u64 16)
+                (const u64 0) pview))
+    (bytes.free pb)
+    (return (call conn_driver_rc conn rc)))
+
+  (fn prio_is_ows
+    (params (c u32))
+    (ret bool)
+    (effects)
+    (return (or (eq c (const u32 32)) (eq c (const u32 9)))))
+
+  (fn prio_is_key
+    (params (c u32))
+    (ret bool)
+    (effects)
+    (if (and (ge c (const u32 97)) (le c (const u32 122)))
+      (do (return (const bool true))) (do))
+    (if (and (ge c (const u32 48)) (le c (const u32 57)))
+      (do (return (const bool true))) (do))
+    (if (or (eq c (const u32 42)) (or (eq c (const u32 45)) (eq c (const u32 95))))
+      (do (return (const bool true))) (do))
+    (return (const bool false)))
+
+  (fn prio_is_token
+    (params (c u32))
+    (ret bool)
+    (effects)
+    (return (and (gt c (const u32 32))
+                 (and (lt c (const u32 127))
+                      (and (ne c (const u32 44)) (ne c (const u32 59)))))))
+
+  (fn prio_skip_ows
+    (params (vp (rawptr u8)) (pos u64) (len u64))
+    (ret u64)
+    (effects alloc)
+    (safety unsafe)
+    (let p pos)
+    (while (and (lt p len) (call prio_is_ows (call raw_load_u8_at vp p)))
+      (do (set p (add p (const u64 1)))))
+    (return p))
+
+  (fn prio_scan_key
+    (params (vp (rawptr u8)) (pos u64) (len u64))
+    (ret u64)
+    (effects alloc)
+    (safety unsafe)
+    (let p pos)
+    (while (and (lt p len) (call prio_is_key (call raw_load_u8_at vp p)))
+      (do (set p (add p (const u64 1)))))
+    (return p))
+
+  (fn prio_scan_token
+    (params (vp (rawptr u8)) (pos u64) (len u64))
+    (ret u64)
+    (effects alloc)
+    (safety unsafe)
+    (let p pos)
+    (while (and (lt p len) (call prio_is_token (call raw_load_u8_at vp p)))
+      (do (set p (add p (const u64 1)))))
+    (return p))
+
+  (fn prio_key_start_ok
+    (params (c u32))
+    (ret bool)
+    (effects)
+    (return (or (and (ge c (const u32 97)) (le c (const u32 122)))
+                (eq c (const u32 42)))))
+
+  (fn prio_member
+    (params (vp (rawptr u8)) (pos u64) (len u64) (urg u32) (inc u32))
+    (ret prio_parse_res)
+    (effects alloc)
+    (safety unsafe)
+    (let p pos)
+    (let k0 (call raw_load_u8_at vp p))
+    (if (not (call prio_key_start_ok k0))
+      (do (return (make prio_parse_res (field ok (const bool false)) (field pos pos) (field urg urg) (field inc inc)))) (do))
+    (let ks p)
+    (while (and (lt p len) (call prio_is_key (call raw_load_u8_at vp p)))
+      (do (set p (add p (const u64 1)))))
+    (let kl (sub p ks))
+    (let is_u (and (eq kl (const u64 1)) (eq k0 (const u32 117))))
+    (let is_i (and (eq kl (const u64 1)) (eq k0 (const u32 105))))
+    (set p (call prio_skip_ows vp p len))
+    (let has_eq (and (lt p len) (eq (call raw_load_u8_at vp p) (const u32 61))))
+    (if has_eq
+      (do
+        (set p (add p (const u64 1)))
+        (set p (call prio_skip_ows vp p len))
+        (if (ge p len)
+          (do (return (make prio_parse_res (field ok (const bool false)) (field pos pos) (field urg urg) (field inc inc)))) (do)))
+      (do))
+    (let u2 urg)
+    (let i2 inc)
+    (let ok (const bool true))
+    (if (not has_eq)
+      (do
+        (if is_u (do (set ok (const bool false))) (do))
+        (if is_i (do (set i2 (const u32 1))) (do)))
+      (do
+        (let c (call raw_load_u8_at vp p))
+        (if (eq c (const u32 63))
+          (do
+            (let qp (add p (const u64 1)))
+            (if (ge qp len) (do (set ok (const bool false))) (do))
+            (if ok
+              (do
+                (let bq (call raw_load_u8_at vp qp))
+                (if (not (or (eq bq (const u32 48)) (eq bq (const u32 49))))
+                  (do (set ok (const bool false))) (do))
+                (if ok
+                  (do
+                    (if is_u (do (set ok (const bool false))) (do))
+                    (if ok
+                      (do
+                        (if is_i (do (set i2 (sub bq (const u32 48)))) (do))
+                        (set p (add qp (const u64 1))))
+                      (do)))
+                  (do)))
+              (do)))
+          (do
+            (let ts p)
+            (while (and (lt p len) (call prio_is_token (call raw_load_u8_at vp p)))
+              (do (set p (add p (const u64 1)))))
+            (let tl (sub p ts))
+            (if (eq tl (const u64 0)) (do (set ok (const bool false))) (do))
+            (if ok
+              (do
+                (if is_u
+                  (do
+                    (if (eq tl (const u64 1))
+                      (do
+                        (let dv (call raw_load_u8_at vp ts))
+                        (if (and (ge dv (const u32 48)) (le dv (const u32 55)))
+                          (do (set u2 (sub dv (const u32 48))))
+                          (do (set ok (const bool false)))))
+                      (do (set ok (const bool false)))))
+                  (do))
+                (if is_i (do (set ok (const bool false))) (do)))
+              (do)))))
+      )
+    (return (make prio_parse_res
+              (field ok ok)
+              (field pos p)
+              (field urg u2)
+              (field inc i2))))
+
+  (fn anhttp2_priority_parse
+    (doc "Parse an RFC 9218 Priority field value into urgency (default 3) and incremental (default 0); returns 0 valid, -1 malformed.")
+    (params (value (rawptr u8)) (len u64)
+            (urgency_out (rawptr-mut u32))
+            (incremental_out (rawptr-mut u32)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (and (ptr.is_null value) (gt len (const u64 0)))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (gt len (call max_input_len))
+      (do (return (call rc_invalid_argument))) (do))
+    (let vp (ptr.from_u64 u8 (unsafe (ptr.to_u64 value))))
+    (let urg (const u32 3))
+    (let incv (const u32 0))
+    (let pos (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt pos len))
+      (do
+        (set pos (call prio_skip_ows vp pos len))
+        (if (ge pos len)
+          (do (set ok (const bool false)))
+          (do))
+        (if ok
+          (do
+            (let mr (call prio_member vp pos len urg incv))
+            (let mok (get mr ok))
+            (let mpos (get mr pos))
+            (let murg (get mr urg))
+            (let minc (get mr inc))
+            (drop mr)
+            (if mok
+              (do
+                (set pos mpos)
+                (set urg murg)
+                (set incv minc))
+              (do (set ok (const bool false)))))
+          (do))
+        (if ok
+          (do
+            (set pos (call prio_skip_ows vp pos len))
+            (if (lt pos len)
+              (do
+                (if (eq (call raw_load_u8_at vp pos) (const u32 44))
+                  (do (set pos (add pos (const u64 1))))
+                  (do (set ok (const bool false)))))
+              (do)))
+          (do))))
+    (if (not ok)
+      (do (return (call rc_invalid_argument))) (do))
+    (if (not (ptr.is_null urgency_out))
+      (do (ptr.store urgency_out urg)) (do))
+    (if (not (ptr.is_null incremental_out))
+      (do (ptr.store incremental_out incv)) (do))
+    (return (call rc_ok)))
+
 )
