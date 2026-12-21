@@ -127,25 +127,24 @@ PROTOCOL_ERROR。
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-第五轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
+第六轮结果（3×15 轮交替、`taskset -c 0`，中位/min）见
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。anhttp2 native 对 nghttp2 全部 9 条
-达 **1.74x-6.81x**，对 hidi 全部 9 条达 **1.42x-4.39x**。`data_16k` 为
-**172.8 ns**（对 nghttp2 3.87x、对 hidi **1.62x**）：基准把帧保存在可复用
-`bytes` 缓冲中，用 `bytes.data_addr` 取得基址并对校验和做 32 字节对齐的
-SIMD 扫描（首尾 32 字节按 mod 8 字节通道折叠，主体保持 512 字节八累加器
-展开，折叠结果按对齐偏移旋转）。`huffman_decode` 为 **1.80x nghttp2 /
-1.42x hidi**；`request_stream` 为 **6.81x / 2.80x**（callgrind Ir 从 17.21M
-降到 **11.39M**），`headers_block` 2.11x / 2.08x。新增
-`huffman_decode_into` 调用方缓冲路径在同一 bundle 上测得 **10.68 us/op**、
-峰值 RSS **2.6 MB**（`tests/bench/run_into.py`），低于 hidi 的 3.7 MB；
-保留旧字符串返回 API 时整包峰值 **10.4 MB**，其中约 8 MB 是 2000 次
-`huffman_decode` 保留的不可变输出字符串。第一阶段目标（对 nghttp2 全部
-≥1.2x 且对 hidi 在 ±5% 内或更快）以及第二阶段性能目标（对 hidi 全部
-≥1.2x）均已达到；第二阶段“整包 RSS 低于两者”在使用调用方缓冲 API 时低于
-hidi，但仍比 nghttp2 峰值高约 0.8 MB（仅 huffman into 单进程为 1.8-1.9 MB，
-与 nghttp2 峰值相当）；旧字符串 API 仍受运行时无可释放字符串限制。剩余瓶颈
-与所需原语（字符串释放/arena 重置、免清零长度推进）记录在
-`docs/BENCHMARKS.md`。未通过更换负载或口径隐藏差距。
+负载达 **2.27x-5.78x**（9/9 均 ≥2.27x，即 9/9 达 ≥2.2x 余量），对 hidi 有 7 条
+达 **2.12x-5.23x**；其余两条为 `huffman_decode` **1.73x**（第五轮 1.42x）与
+`data_16k` **1.53x**。`data_16k` 为 **157.9 ns**（对 nghttp2 3.73x、对 hidi
+1.53x），校验和 harness 与第五轮相同；`huffman_decode` 为 **9.28 us**
+（2.27x / 1.73x），使用拆分 14-bit 解码表、两步展开快速循环与 48-bit 预取；
+`hpack_encode_100` 为 **8.59 us**（2.60x / 2.71x），使用直接字节对 Huffman
+表与 32-bit 移位寄存器编码器。`hpack_decode_browser` 2.53x / 2.21x，
+`hpack_decode_100` 2.43x / 2.69x，`request_stream` 5.78x / 2.12x，
+`headers_block` 2.57x / 2.31x。`huffman_decode_into` 调用方缓冲路径在同一
+bundle 上测得 **6.77 us/op**、峰值 RSS **2.82 MB**（单进程隔离 1.84 MB、
+6.45 us），低于 hidi 的 3.56 MB；保留旧字符串返回 API 时整包峰值
+**10.59 MB**（第五轮 10.45 MB，约 +0.14 MB 来自更大的只读解码表），其中约
+8 MB 是 2000 次 `huffman_decode` 保留的不可变输出字符串。对 nghttp2 全项
+≥2× 的硬目标已达成；对 hidi 7/9 达 ≥2×，其余两条已改善且 `data_16k` 受
+校验和 harness 限制。剩余瓶颈与所需原语记录在 `docs/BENCHMARKS.md`。未通过
+更换负载或口径隐藏差距。
 
 ## 状态
 

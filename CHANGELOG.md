@@ -44,6 +44,20 @@ Entries are generated from conventional commit subjects.
 
 ### Changed
 
+- Performance round 6: Huffman decoding uses split 14-bit consumed-bit and
+  symbol tables, a 48-bit refill, a two-step unrolled fast loop, conditional
+  16-bit two-symbol stores and a bulk final-segment refill; Huffman encoding
+  uses a direct 256x256 left-aligned pair table with a 32-bit shift register
+  and four-pair unrolling. HPACK decoding grows the dynamic-table state vector
+  geometrically, allocates the decoder output buffer lazily with exact
+  capacity, inlines literal/string decoding and avoids helper calls for
+  short string lengths; frame SETTINGS validation uses unchecked payload loads
+  after the parser's bounds check. All 9 workloads are 2.27x-5.78x nghttp2
+  (`huffman_decode` 2.27x, `hpack_encode_100` 2.60x, `hpack_decode_browser`
+  2.53x) and 7/9 are >=2x hidi (`huffman_decode` 1.73x, `data_16k` 1.53x);
+  legacy full-bundle peak RSS is 10.59 MB (round 5: 10.45 MB, larger read-only
+  decode tables) and caller-buffer `into` mode is 2.82 MB (1.84 MB isolated).
+
 - Performance round 5: `data_16k` aligns its 32-byte AVX2 XOR sweep using the
   `bytes.data_addr` base of the frame's bytes buffer (leading/trailing 32 bytes
   folded as byte-lane XORs and the fold rotated by the alignment offset),

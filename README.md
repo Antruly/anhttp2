@@ -166,27 +166,27 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 `hpack_encode_browser`, `hpack_encode_100`, `huffman_decode`,
 `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 
-Round-5 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
+Round-6 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native beats nghttp2 on all
-nine workloads by **1.74x-6.81x** and hidi on all nine by **1.42x-4.39x**.
-`data_16k` is **172.8 ns** (3.87x nghttp2, **1.62x hidi**): the benchmark holds
-the frame in a reusable `bytes` buffer and feeds its `bytes.data_addr` base to
-an alignment-aware 32-byte SIMD checksum sweep (leading/trailing 32 bytes folded
-by byte lane, 512-byte eight-accumulator body, rotated fold). `huffman_decode`
-is **1.80x nghttp2 / 1.42x hidi**; `request_stream` is **6.81x / 2.80x**
-(callgrind Ir 17.21M -> **11.39M**) and `headers_block` is 2.11x / 2.08x.
-The new `huffman_decode_into` caller-buffer path measures **10.68 us/op** and
-**2.6 MB** peak RSS for the same bundle (`tests/bench/run_into.py`), below
-hidi's 3.7 MB; with the legacy string-returning API the bundle peaks at
-**10.4 MB**, of which ~8 MB is immutable decoded strings retained by the
-runtime for the 2,000-iteration `huffman_decode` loop. Stage 1 (>= 1.2x nghttp2
-on all workloads and within 5% of hidi or faster) and the Stage-2 performance
-target (>= 1.2x hidi on every workload) are **met**. Stage 2's full-bundle RSS
-requirement below both references is met against hidi via the caller-buffer
-API, while the legacy string API still retains unreclaimable strings and the
-full into-mode bundle remains ~0.8 MB above nghttp2's peak (the isolated huffman
-into process is 1.8-1.9 MB, at the nghttp2 peak). Remaining bottlenecks and
-needed runtime primitives (string free/arena reset, no-zero length advance) are
+nine workloads by **2.27x-5.78x** (all nine >= 2.27x, i.e. 9/9 >= 2.2x) and
+hidi on seven workloads by **2.12x-5.23x**; the two remaining hidi ratios are
+`huffman_decode` **1.73x** (up from 1.42x) and `data_16k` **1.53x**. `data_16k`
+is **157.9 ns** (3.73x nghttp2, 1.53x hidi) with the unchanged round-5 harness
+checksum; `huffman_decode` is **9.28 us** (2.27x nghttp2 / 1.73x hidi) using
+the split 14-bit decode tables, two-step unrolled loop and 48-bit refill, and
+`hpack_encode_100` is **8.59 us** (2.60x / 2.71x) with the direct byte-pair
+Huffman table and 32-bit shift-register encoder. `hpack_decode_browser` is
+2.53x / 2.21x, `hpack_decode_100` 2.43x / 2.69x, `request_stream` 5.78x /
+2.12x and `headers_block` 2.57x / 2.31x. The `huffman_decode_into`
+caller-buffer path measures **6.77 us/op** and **2.82 MB** peak RSS for the
+same bundle (isolated process 1.84 MB, 6.45 us), below hidi's 3.56 MB; with
+the legacy string-returning API the bundle peaks at **10.59 MB** (round 5:
+10.45 MB; the ~0.14 MB increase is from the larger read-only decode tables),
+of which ~8 MB is immutable decoded strings retained by the runtime for the
+2,000-iteration `huffman_decode` loop. The hard wall target of >= 2x nghttp2
+on every workload is met; hidi is >= 2x on 7/9 and improved on the remaining
+two (`data_16k` is checksum/harness-bound). Remaining bottlenecks and needed
+runtime primitives (string free/arena reset, no-zero length advance) are
 documented in `docs/BENCHMARKS.md`. No workloads or measurement rules were
 changed to hide any gap.
 
