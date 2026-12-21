@@ -31,7 +31,11 @@
           frame_ser_data frame_ser_headers frame_ser_priority frame_ser_rst
           frame_ser_settings frame_ser_push_promise frame_ser_ping
           frame_ser_goaway frame_ser_window_update frame_ser_continuation
-          frame_ser_unknown))
+          frame_ser_unknown
+          frame_write_header frame_write_data frame_write_headers
+          frame_write_priority frame_write_rst frame_write_settings
+          frame_write_push_promise frame_write_ping frame_write_goaway
+          frame_write_window_update frame_write_continuation frame_write_unknown))
   (import "conn.anl"
     (only conn_new_ex conn_free conn_set_local_settings conn_feed
           conn_ev_count conn_ev_type conn_ev_stream conn_ev_flags conn_ev_len
@@ -177,39 +181,24 @@
         (ptr.store out_len n)
         (return (call rc_buffer_too_small)))
       (do))
-    (if (eq n (const u64 0))
+    (let base (unsafe (ptr.to_u64 out)))
+    (let i (const u64 0))
+    (while (le (add i (const u64 8)) n)
       (do
-        (if (ge cap (const u64 1))
-          (do
-            (let zaddr (unsafe (ptr.to_u64 out)))
-            (let zp (unsafe (ptr.from_u64 u8 zaddr)))
-            (unsafe (ptr.store zp (const u8 0))))
-          (do))
-        (ptr.store out_len (const u64 0))
-        (return (call rc_ok)))
-      (do))
-    (let b (bytes.new (add n (const u64 1))))
-    (if (le b (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let ap (bytes.append_str b s))
-    (if (not ap)
+        (let v (str.load_u64_le_unchecked s i))
+        (let p64 (unsafe (ptr.from_u64 u64 (add base i))))
+        (unsafe (ptr.store p64 v))
+        (set i (add i (const u64 8)))))
+    (while (lt i n)
       (do
-        (bytes.free b)
-        (return (call rc_no_memory)))
-      (do))
-    (let ok (bytes.copy_to_raw b (const u64 0) out n))
-    (bytes.free b)
-    (if (not ok)
-      (do
-        (ptr.store out_len (const u64 0))
-        (return (call rc_invalid_argument)))
-      (do))
+        (let b (str.byte_at_unchecked s i))
+        (let p8 (unsafe (ptr.from_u64 u8 (add base i))))
+        (unsafe (ptr.store p8 (cast wrap u8 b)))
+        (set i (add i (const u64 1)))))
     (if (ge cap (add n (const u64 1)))
       (do
-        (let addr2 (unsafe (ptr.to_u64 out)))
-        (let pn2 (unsafe (ptr.from_u64 u8 (add addr2 n))))
-        (unsafe (ptr.store pn2 (const u8 0))))
+        (let pn (unsafe (ptr.from_u64 u8 (add base n))))
+        (unsafe (ptr.store pn (const u8 0))))
       (do))
     (ptr.store out_len n)
     (return (call rc_ok)))
@@ -1439,6 +1428,21 @@
       (do))
     (return (const bool true)))
 
+  (fn finish_build_bytes
+    (params (b i64) (rc u64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (if (ne rc (const u64 0))
+      (do
+        (bytes.free b)
+        (return (call rc_http2 rc)))
+      (do))
+    (let r (call copy_from_bytes b (const u64 0) (bytes.len b) out cap out_len))
+    (bytes.free b)
+    (return r))
+
   (fn anhttp2_frame_header_build
     (doc "Write a 9-byte frame header into out; returns HTTP/2 PROTOCOL_ERROR as -101 for out-of-range fields.")
     (params (length u64) (ftype u64) (flags u64) (stream u64)
@@ -1454,11 +1458,11 @@
     (if (and (ptr.is_null out) (gt cap (const u64 0)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let h (call frame_header length ftype flags stream))
-    (if (ne (str.len h) (const u64 9))
-      (do (return (call rc_http2 (cast wrap u64 (const i64 1)))))
-      (do))
-    (return (call copy_from_string h out cap out_len)))
+    (let b (bytes.new (const u64 9)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (if (not (call frame_write_header b length ftype flags stream))
+      (do (bytes.free b) (return (call rc_http2 (const u64 1)))) (do))
+    (return (call finish_build_bytes b (const u64 0) out cap out_len)))
 
   (fn anhttp2_frame_build
     (doc "Build a raw frame (header+payload) for any type/flags/stream; validates the 24-bit length and 31-bit stream id.")
@@ -1485,41 +1489,16 @@
                     (gt payload_len (const u64 16777215)))))
       (do (return (call rc_http2 (const u64 1))))
       (do))
-    (let h (call frame_header payload_len ftype flags stream))
-    (if (eq (str.len h) (const u64 0))
-      (do (return (call rc_http2 (const u64 1))))
-      (do))
-    (let total (add (const u64 9) payload_len))
-    (let b (bytes.new total))
-    (if (le b (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let a1 (bytes.append_str b h))
+    (let b (bytes.new (add (const u64 9) payload_len)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (if (not (call frame_write_header b payload_len ftype flags stream))
+      (do (bytes.free b) (return (call rc_http2 (const u64 1)))) (do))
     (let ok (const bool true))
-    (if (not a1) (do (set ok (const bool false))) (do))
-    (if (and ok (gt payload_len (const u64 0)))
-      (do
-        (let a2 (bytes.append_raw b payload payload_len))
-        (if (not a2) (do (set ok (const bool false))) (do)))
-      (do))
+    (if (gt payload_len (const u64 0))
+      (do (set ok (bytes.append_raw b payload payload_len))) (do))
     (if (not ok)
-      (do
-        (bytes.free b)
-        (return (call rc_no_memory)))
-      (do))
-    (let rc (call copy_from_bytes b (const u64 0) total out cap out_len))
-    (bytes.free b)
-    (return rc))
-
-  (fn frame_build_with_raw
-    (params (sr ser_result) (hb i64) (out (rawptr-mut u8)) (cap u64)
-            (out_len (rawptr-mut u64)))
-    (ret i64)
-    (effects alloc)
-    (safety unsafe)
-    (let rc (call finish_ser sr out cap out_len))
-    (bytes.free hb)
-    (return rc))
+      (do (bytes.free b) (return (call rc_no_memory))) (do))
+    (return (call finish_build_bytes b (const u64 0) out cap out_len)))
 
   (fn anhttp2_frame_build_data
     (doc "Build a DATA frame (optionally padded/END_STREAM) into out.")
@@ -1540,13 +1519,20 @@
     (if (not (call raw_arg_ok data data_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw data data_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let ds (bytes.as_string hb (const u64 0) data_len))
-    (let sr (call frame_ser_data stream end_stream padded pad_len ds max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let extra (if padded (add (const u64 1) pad_len) (const u64 0)))
+    (let b (bytes.new (add (add data_len extra) (const u64 9))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq data_len (const u64 0))
+      (do (set rc (call frame_write_data b stream end_stream padded pad_len "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw data data_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let ds (bytes.as_string hb (const u64 0) data_len))
+        (set rc (call frame_write_data b stream end_stream padded pad_len ds max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_headers
     (doc "Build a HEADERS frame (padded/priority/END_STREAM/END_HEADERS) into out.")
@@ -1569,14 +1555,23 @@
     (if (not (call raw_arg_ok fragment fragment_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw fragment fragment_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let fs (bytes.as_string hb (const u64 0) fragment_len))
-    (let sr (call frame_ser_headers stream end_stream end_headers padded pad_len
-              has_priority exclusive dependency weight fs max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add (add fragment_len (const u64 64)) (const u64 9))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq fragment_len (const u64 0))
+      (do (set rc (call frame_write_headers b stream end_stream end_headers
+                       padded pad_len has_priority exclusive dependency weight
+                       "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw fragment fragment_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let fs (bytes.as_string hb (const u64 0) fragment_len))
+        (set rc (call frame_write_headers b stream end_stream end_headers
+                    padded pad_len has_priority exclusive dependency weight
+                    fs max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_priority
     (doc "Build a PRIORITY frame into out.")
@@ -1593,8 +1588,10 @@
     (if (and (ptr.is_null out) (gt cap (const u64 0)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let sr (call frame_ser_priority stream exclusive dependency weight))
-    (return (call finish_ser sr out cap out_len)))
+    (let b (bytes.new (const u64 14)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (call frame_write_priority b stream exclusive dependency weight))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_rst_stream
     (doc "Build a RST_STREAM frame into out.")
@@ -1611,8 +1608,10 @@
     (if (and (ptr.is_null out) (gt cap (const u64 0)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let sr (call frame_ser_rst stream error_code))
-    (return (call finish_ser sr out cap out_len)))
+    (let b (bytes.new (const u64 13)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (call frame_write_rst b stream error_code))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_settings
     (doc "Build a SETTINGS frame from a raw 6-byte-per-setting payload; role validates receiver-side SETTINGS values (0 client, 1 server).")
@@ -1636,13 +1635,19 @@
     (if (and (ne role (call role_client)) (ne role (call role_server)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw params params_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let ps (bytes.as_string hb (const u64 0) params_len))
-    (let sr (call frame_ser_settings ack ps max_frame_size role))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add params_len (const u64 9))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq params_len (const u64 0))
+      (do (set rc (call frame_write_settings b ack "" max_frame_size role)))
+      (do
+        (let hb (bytes.new_from_raw params params_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let ps (bytes.as_string hb (const u64 0) params_len))
+        (set rc (call frame_write_settings b ack ps max_frame_size role))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_push_promise
     (doc "Build a PUSH_PROMISE frame into out.")
@@ -1664,14 +1669,21 @@
     (if (not (call raw_arg_ok fragment fragment_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw fragment fragment_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let fs (bytes.as_string hb (const u64 0) fragment_len))
-    (let sr (call frame_ser_push_promise stream end_headers padded pad_len
-              promised fs max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add (add fragment_len (const u64 64)) (const u64 13))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq fragment_len (const u64 0))
+      (do (set rc (call frame_write_push_promise b stream end_headers padded
+                       pad_len promised "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw fragment fragment_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let fs (bytes.as_string hb (const u64 0) fragment_len))
+        (set rc (call frame_write_push_promise b stream end_headers padded
+                    pad_len promised fs max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_ping
     (doc "Build a PING frame into out.")
@@ -1688,8 +1700,10 @@
     (if (and (ptr.is_null out) (gt cap (const u64 0)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let sr (call frame_ser_ping ack opaque))
-    (return (call finish_ser sr out cap out_len)))
+    (let b (bytes.new (const u64 17)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (call frame_write_ping b ack opaque))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_goaway
     (doc "Build a GOAWAY frame into out with optional debug data.")
@@ -1710,13 +1724,19 @@
     (if (not (call raw_arg_ok debug debug_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw debug debug_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let ds (bytes.as_string hb (const u64 0) debug_len))
-    (let sr (call frame_ser_goaway last_stream error_code ds max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add debug_len (const u64 17))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq debug_len (const u64 0))
+      (do (set rc (call frame_write_goaway b last_stream error_code "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw debug debug_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let ds (bytes.as_string hb (const u64 0) debug_len))
+        (set rc (call frame_write_goaway b last_stream error_code ds max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_window_update
     (doc "Build a WINDOW_UPDATE frame into out.")
@@ -1733,8 +1753,10 @@
     (if (and (ptr.is_null out) (gt cap (const u64 0)))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let sr (call frame_ser_window_update stream increment))
-    (return (call finish_ser sr out cap out_len)))
+    (let b (bytes.new (const u64 13)))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (call frame_write_window_update b stream increment))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_continuation
     (doc "Build a CONTINUATION frame into out.")
@@ -1755,13 +1777,19 @@
     (if (not (call raw_arg_ok fragment fragment_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw fragment fragment_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let fs (bytes.as_string hb (const u64 0) fragment_len))
-    (let sr (call frame_ser_continuation stream end_headers fs max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add fragment_len (const u64 9))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq fragment_len (const u64 0))
+      (do (set rc (call frame_write_continuation b stream end_headers "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw fragment fragment_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let fs (bytes.as_string hb (const u64 0) fragment_len))
+        (set rc (call frame_write_continuation b stream end_headers fs max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   (fn anhttp2_frame_build_unknown
     (doc "Build an extension/unknown frame (type >= 9); types 0..8 use the typed builders.")
@@ -1782,13 +1810,19 @@
     (if (not (call raw_arg_ok payload payload_len))
       (do (return (call rc_invalid_argument)))
       (do))
-    (let hb (bytes.new_from_raw payload payload_len))
-    (if (le hb (const i64 0))
-      (do (return (call rc_no_memory)))
-      (do))
-    (let ps (bytes.as_string hb (const u64 0) payload_len))
-    (let sr (call frame_ser_unknown ftype flags stream ps max_frame_size))
-    (return (call frame_build_with_raw sr hb out cap out_len)))
+    (let b (bytes.new (add payload_len (const u64 9))))
+    (if (le b (const i64 0)) (do (return (call rc_no_memory))) (do))
+    (let rc (const u64 0))
+    (if (eq payload_len (const u64 0))
+      (do (set rc (call frame_write_unknown b ftype flags stream "" max_frame_size)))
+      (do
+        (let hb (bytes.new_from_raw payload payload_len))
+        (if (le hb (const i64 0))
+          (do (bytes.free b) (return (call rc_no_memory))) (do))
+        (let ps (bytes.as_string hb (const u64 0) payload_len))
+        (set rc (call frame_write_unknown b ftype flags stream ps max_frame_size))
+        (bytes.free hb)))
+    (return (call finish_build_bytes b rc out cap out_len)))
 
   ;; ------------------------------------------------------------------
   ;; Connection handles (receive-side state machine + frame builders)

@@ -346,11 +346,14 @@
                         (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 symt)))
                         (set oidx (add oidx (const u64 1))))
                       (do
-                        (let tmask (sub (shl (const u64 1) nbits) (const u64 1)))
-                        (let ttop (shr acc (sub (const u64 64) nbits)))
-                        (if (ne ttop tmask)
+                        (if (gt nbits (const u64 7))
                           (do (set ok (const bool false)))
-                          (do))
+                          (do
+                            (let tmask (sub (shl (const u64 1) nbits) (const u64 1)))
+                            (let ttop (shr acc (sub (const u64 64) nbits)))
+                            (if (ne ttop tmask)
+                              (do (set ok (const bool false)))
+                              (do))))
                         (set tdone (const bool true))))))))
                 (break))))
           (do

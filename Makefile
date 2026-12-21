@@ -39,7 +39,7 @@ LIBSRC := src/capi.anl src/model.anl src/tables.anl src/huffman.anl \
 
 .PHONY: all prepare check build build-baseline build-diff build-bench \
         test diff-test split-test bench lib capi-smoke capi-test \
-        capi-driver-test bench-capi clean
+        capi-driver-test capi-leak-test bench-capi clean
 
 all: build
 
@@ -105,7 +105,7 @@ $(BUILD)/libanhttp2.so: $(LIBSRC) include/anhttp2.h | prepare
 capi-smoke: build lib
 	python3 tests/capi_smoke.py
 
-capi-test: capi-smoke capi-driver-test
+capi-test: capi-smoke capi-driver-test capi-leak-test
 	@if command -v $(CC) >/dev/null 2>&1; then \
 		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_c_smoke.c \
 			-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_c_smoke && \
@@ -124,6 +124,11 @@ capi-driver-test: lib
 	else \
 		echo "capi-driver-test: C compiler '$(CC)' not found; skipped C driver smoke"; \
 	fi
+
+capi-leak-test: lib
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_leak_test.c \
+		-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_leak_test
+	./$(BUILD)/capi_leak_test
 
 bench-capi: lib prepare
 	$(CC) -O3 -g -fno-ipa-cp -fno-ipa-cp-clone -Iinclude tests/bench/bench_capi.c \
