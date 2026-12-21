@@ -1042,6 +1042,7 @@
               (field pos p))))
 
   (fn hp_decode_string_raw
+    (inline)
     (doc "Decode a string literal (no cache) and append its bytes to out_h.")
     (params (ob i64) (block string) (pos u64) (end u64))
     (ret int_result)
@@ -1418,6 +1419,7 @@
     (return (make step_result (field status (call hp_status_ok)) (field err (call hp_err_none)) (field pos p))))
 
   (fn hp_decode_literal
+    (inline)
     (params (h i64) (block string) (pos u64) (end u64) (ob i64) (spans i64)
             (prefix_bits u64) (add_table bool) (compact bool) (ovh i64)
             (emit_cls bool) (lazy bool))
@@ -1452,8 +1454,9 @@
             (let slotn (call hp_dyn_slot h (sub name_idx (const u64 62))))
             (call hp_dyn_app_name h ob slotn)))
         (set p2 p1)))
-    (let nlen (sub (bytes.len ob) noff))
-    (let voff (bytes.len ob))
+    (let nend (bytes.len ob))
+    (let nlen (sub nend noff))
+    (let voff nend)
     (let sv (if (and (ne name_idx (const u64 0)) emit_cls)
               (call hp_decode_string_into h ob block p2 end (const bool true))
               (call hp_decode_string_raw ob block p2 end)))
