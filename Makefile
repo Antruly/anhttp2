@@ -113,6 +113,14 @@ capi-test: capi-smoke
 		echo "capi-test: C compiler '$(CC)' not found; skipped C smoke"; \
 	fi
 
+bench-capi: lib prepare
+	$(CC) -O3 -g -fno-ipa-cp -fno-ipa-cp-clone -Iinclude tests/bench/bench_capi.c \
+		-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/bench_capi
+	@if [ ! -f tests/bench/messages.bin ]; then \
+		python3 tests/bench/messages.py tests/bench/messages.bin || exit 1; \
+	fi
+	python3 tests/bench/bench_capi.py
+
 test: build build-diff
 	./tests/run_tests.sh
 
