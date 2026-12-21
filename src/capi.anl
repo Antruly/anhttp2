@@ -1,0 +1,995 @@
+(anl 1
+  (module anhttp2.capi)
+
+  ;; C ABI shared library for anhttp2.  Exported symbols use the anhttp2_
+  ;; prefix; the public header is include/anhttp2.h.
+
+  (import "model.anl"
+    (only hp_status_ok hp_status_error hp_err_none
+          hpack_result encode_result
+          hdr_name_off hdr_name_len hdr_value_off hdr_value_len
+          handle_to_lo handle_to_hi handle_from))
+  (import "hpack.anl"
+    (only hpack_dec_new hpack_dec_free hpack_dec_decode
+          hpack_dec_set_max_table_size hpack_dec_set_max_header_list_size
+          hpack_dec_table_bytes
+          hpack_enc_new hpack_enc_free hpack_enc_encode_flags
+          hpack_enc_set_table_size hpack_enc_set_table_size_now
+          hpack_enc_set_huffman))
+
+  ;; ------------------------------------------------------------------
+  ;; Return codes (kept in sync with include/anhttp2.h)
+  ;; ------------------------------------------------------------------
+
+  (fn rc_ok (params) (ret i64) (effects) (return (const i64 0)))
+  (fn rc_invalid_argument (params) (ret i64) (effects) (return (const i64 -1)))
+  (fn rc_no_memory (params) (ret i64) (effects) (return (const i64 -2)))
+  (fn rc_buffer_too_small (params) (ret i64) (effects) (return (const i64 -3)))
+  (fn rc_no_header (params) (ret i64) (effects) (return (const i64 -4)))
+
+  ;; HTTP/2 error codes are mapped to negative return codes -100 - code.
+  ;; HPACK encoder errors are mapped to -200 - hpack_err.
+  (fn rc_http2 (params (code u64)) (ret i64) (effects)
+    (return (sub (const i64 -100) (cast wrap i64 code))))
+  (fn rc_hpack_err (params (err u64)) (ret i64) (effects)
+    (return (sub (const i64 -200) (cast wrap i64 err))))
+
+  ;; Largest accepted input length (same 1<<48 guard as anhttp1/anjson).
+  (fn max_input_len (params) (ret u64) (effects)
+    (return (const u64 281474976710656)))
+
+  ;; ------------------------------------------------------------------
+  ;; Carrier helpers (a bytes handle holding little-endian u64 fields)
+  ;; ------------------------------------------------------------------
+
+  (fn carrier_get
+    (inline)
+    (params (id i64) (off u64))
+    (ret u64)
+    (effects alloc)
+    (if (le id (const i64 0))
+      (do (return (const u64 0)))
+      (do))
+    (return (bytes.load_u64_le id off (const u64 0))))
+
+  (fn carrier_set
+    (params (id i64) (off u64) (v u64))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.store_u64_le id off v)))
+
+  ;; ------------------------------------------------------------------
+  ;; Caller-buffer copy semantics (same as anhttp1/anjson):
+  ;;   out_len required; out == NULL with cap == 0 is a size query;
+  ;;   out == NULL with cap > 0 is invalid; cap < len -> BUFFER_TOO_SMALL
+  ;;   with *out_len = len and out untouched; cap >= len writes len bytes
+  ;;   and appends NUL when cap >= len + 1 (NUL not counted in *out_len).
+  ;; ------------------------------------------------------------------
+
+  (fn copy_from_bytes
+    (params (src i64) (off u64) (len u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (ptr.is_null out)
+      (do
+        (if (eq len (const u64 0))
+          (do (return (call rc_ok)))
+          (do
+            (ptr.store out_len len)
+            (return (call rc_buffer_too_small)))))
+      (do))
+    (if (gt len cap)
+      (do
+        (ptr.store out_len len)
+        (return (call rc_buffer_too_small)))
+      (do))
+    (let ok (bytes.copy_to_raw src off out len))
+    (if (not ok)
+      (do
+        (ptr.store out_len (const u64 0))
+        (return (call rc_invalid_argument)))
+      (do))
+    (if (ge cap (add len (const u64 1)))
+      (do
+        (let addr (unsafe (ptr.to_u64 out)))
+        (let pn (unsafe (ptr.from_u64 u8 (add addr len))))
+        (unsafe (ptr.store pn (const u8 0))))
+      (do))
+    (ptr.store out_len len)
+    (return (call rc_ok)))
+
+  (fn copy_from_string
+    (params (s string) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (let n (str.len s))
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (ptr.is_null out)
+      (do
+        (if (eq n (const u64 0))
+          (do (return (call rc_ok)))
+          (do
+            (ptr.store out_len n)
+            (return (call rc_buffer_too_small)))))
+      (do))
+    (if (gt n cap)
+      (do
+        (ptr.store out_len n)
+        (return (call rc_buffer_too_small)))
+      (do))
+    (if (eq n (const u64 0))
+      (do
+        (if (ge cap (const u64 1))
+          (do
+            (let zaddr (unsafe (ptr.to_u64 out)))
+            (let zp (unsafe (ptr.from_u64 u8 zaddr)))
+            (unsafe (ptr.store zp (const u8 0))))
+          (do))
+        (ptr.store out_len (const u64 0))
+        (return (call rc_ok)))
+      (do))
+    (let b (bytes.new (add n (const u64 1))))
+    (if (le b (const i64 0))
+      (do (return (call rc_no_memory)))
+      (do))
+    (let ap (bytes.append_str b s))
+    (if (not ap)
+      (do
+        (bytes.free b)
+        (return (call rc_no_memory)))
+      (do))
+    (let ok (bytes.copy_to_raw b (const u64 0) out n))
+    (bytes.free b)
+    (if (not ok)
+      (do
+        (ptr.store out_len (const u64 0))
+        (return (call rc_invalid_argument)))
+      (do))
+    (if (ge cap (add n (const u64 1)))
+      (do
+        (let addr2 (unsafe (ptr.to_u64 out)))
+        (let pn2 (unsafe (ptr.from_u64 u8 (add addr2 n))))
+        (unsafe (ptr.store pn2 (const u8 0))))
+      (do))
+    (ptr.store out_len n)
+    (return (call rc_ok)))
+
+  ;; ------------------------------------------------------------------
+  ;; HPACK decoder handles
+  ;; ------------------------------------------------------------------
+
+  (fn anhttp2_hpack_decoder_new
+    (doc "Create an HPACK decoder with max_table_size as the SETTINGS_HEADER_TABLE_SIZE limit.")
+    (params (max_table_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let h (call hpack_dec_new max_table_size))
+    (if (le h (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (return h))
+
+  (fn anhttp2_hpack_decoder_free
+    (doc "Release an HPACK decoder handle (<= 0 is a no-op).")
+    (params (dec i64))
+    (ret unit)
+    (effects alloc)
+    (export c)
+    (if (le dec (const i64 0))
+      (do (return (const unit)))
+      (do))
+    (call hpack_dec_free dec)
+    (return (const unit)))
+
+  (fn anhttp2_hpack_decoder_set_max_table_size
+    (doc "Apply a decoder-side SETTINGS_HEADER_TABLE_SIZE limit and evict entries above it.")
+    (params (dec i64) (max_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (le dec (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call hpack_dec_set_max_table_size dec max_size)
+    (return (call rc_ok)))
+
+  (fn anhttp2_hpack_decoder_set_max_header_list_size
+    (doc "Set the decoder maximum header list size (name+value+32 accounting).")
+    (params (dec i64) (max_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (le dec (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call hpack_dec_set_max_header_list_size dec max_size)
+    (return (call rc_ok)))
+
+  (fn anhttp2_hpack_decoder_table_bytes
+    (doc "Current dynamic table size in bytes; 0 for an invalid handle.")
+    (params (dec i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (if (le dec (const i64 0))
+      (do (return (const u64 0)))
+      (do))
+    (return (call hpack_dec_table_bytes dec)))
+
+  ;; HPACK result carrier layout (64 bytes):
+  ;;   0 status (0 ok, 1 error), 8 err (hp_err_*), 16 header_count,
+  ;;   24 table_bytes, 32 body bytes handle, 40 spans vec handle,
+  ;;   48 body_len, 56 size.
+  (fn hp_c_status (params) (ret u64) (effects) (return (const u64 0)))
+  (fn hp_c_err (params) (ret u64) (effects) (return (const u64 8)))
+  (fn hp_c_count (params) (ret u64) (effects) (return (const u64 16)))
+  (fn hp_c_table (params) (ret u64) (effects) (return (const u64 24)))
+  (fn hp_c_body (params) (ret u64) (effects) (return (const u64 32)))
+  (fn hp_c_spans (params) (ret u64) (effects) (return (const u64 40)))
+  (fn hp_c_bodylen (params) (ret u64) (effects) (return (const u64 48)))
+  (fn hp_c_size (params) (ret u64) (effects) (return (const u64 64)))
+
+  (fn hp_carrier_make
+    (params (status i64) (err i64) (hc u64) (tbl u64)
+            (body_h i64) (spans_h i64) (bodylen u64))
+    (ret i64)
+    (effects alloc)
+    (let c (bytes.new (call hp_c_size)))
+    (if (le c (const i64 0))
+      (do
+        (if (gt body_h (const i64 0)) (do (bytes.free body_h)) (do))
+        (if (gt spans_h (const i64 0)) (do (vec.free_u32 spans_h)) (do))
+        (return (const i64 0)))
+      (do))
+    (let sl (bytes.set_len c (call hp_c_size)))
+    (if (not sl)
+      (do
+        (bytes.free c)
+        (if (gt body_h (const i64 0)) (do (bytes.free body_h)) (do))
+        (if (gt spans_h (const i64 0)) (do (vec.free_u32 spans_h)) (do))
+        (return (const i64 0)))
+      (do))
+    (let ok (call carrier_set c (call hp_c_status) (cast wrap u64 status)))
+    (set ok (and ok (call carrier_set c (call hp_c_err) (cast wrap u64 err))))
+    (set ok (and ok (call carrier_set c (call hp_c_count) hc)))
+    (set ok (and ok (call carrier_set c (call hp_c_table) tbl)))
+    (set ok (and ok (call carrier_set c (call hp_c_body) (cast wrap u64 body_h))))
+    (set ok (and ok (call carrier_set c (call hp_c_spans) (cast wrap u64 spans_h))))
+    (set ok (and ok (call carrier_set c (call hp_c_bodylen) bodylen)))
+    (if (not ok)
+      (do
+        (bytes.free c)
+        (if (gt body_h (const i64 0)) (do (bytes.free body_h)) (do))
+        (if (gt spans_h (const i64 0)) (do (vec.free_u32 spans_h)) (do))
+        (return (const i64 0)))
+      (do))
+    (return c))
+
+  (fn anhttp2_hpack_decode_block
+    (doc "Decode one header block with dec. Returns a result handle (> 0) or 0 on invalid arguments/allocation failure; HPACK errors are reported by the result status/error accessors.")
+    (params (dec i64) (data (rawptr u8)) (len u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (le dec (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (const i64 0)))
+      (do))
+    (if (gt len (call max_input_len))
+      (do (return (const i64 0)))
+      (do))
+    (let hb (bytes.new_from_raw data len))
+    (if (le hb (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let buf (bytes.as_string hb (const u64 0) len))
+    (let spans (vec.new_u32 (const u64 64)))
+    (if (le spans (const i64 0))
+      (do
+        (bytes.free hb)
+        (return (const i64 0)))
+      (do))
+    (let rr (call hpack_dec_decode dec buf (const u64 0) len spans))
+    (let st (get rr status))
+    (let er (get rr err))
+    (let hc (get rr hdr_count))
+    (let body (get rr body))
+    (drop rr)
+    (let bodylen (str.len body))
+    (let body_h (bytes.new bodylen))
+    (let okb (const bool true))
+    (if (le body_h (const i64 0))
+      (do
+        (set okb (const bool false)))
+      (do
+        (if (gt bodylen (const u64 0))
+          (do
+            (let ap (bytes.append_str body_h body))
+            (if (not ap) (do (set okb (const bool false))) (do)))
+          (do))))
+    (if (not okb)
+      (do
+        (if (gt body_h (const i64 0)) (do (bytes.free body_h)) (do))
+        (vec.free_u32 spans)
+        (bytes.free hb)
+        (return (const i64 0)))
+      (do))
+    (let owns (vec.new_u32 (add (shl hc (const u64 2)) (const u64 4))))
+    (let oks (const bool true))
+    (if (le owns (const i64 0))
+      (do (set oks (const bool false)))
+      (do
+        (let j (const u64 0))
+        (let words (shl hc (const u64 2)))
+        (while (and oks (lt j words))
+          (do
+            (let wv (vec.get_u32 spans j (const u32 0)))
+            (let pr (vec.push_u32 owns wv))
+            (if (not pr) (do (set oks (const bool false))) (do))
+            (set j (add j (const u64 1)))))))
+    (vec.free_u32 spans)
+    (bytes.free hb)
+    (if (not oks)
+      (do
+        (bytes.free body_h)
+        (if (gt owns (const i64 0)) (do (vec.free_u32 owns)) (do))
+        (return (const i64 0)))
+      (do))
+    (let tbl (call hpack_dec_table_bytes dec))
+    (let carrier (call hp_carrier_make st er hc tbl body_h owns bodylen))
+    (return carrier))
+
+  (fn anhttp2_hpack_result_free
+    (doc "Release an HPACK decode result handle and its copied headers (<= 0 is a no-op).")
+    (params (result i64))
+    (ret unit)
+    (effects alloc)
+    (export c)
+    (if (le result (const i64 0))
+      (do (return (const unit)))
+      (do))
+    (let bh (cast wrap i64 (call carrier_get result (call hp_c_body))))
+    (let sh (cast wrap i64 (call carrier_get result (call hp_c_spans))))
+    (if (gt bh (const i64 0)) (do (bytes.free bh)) (do))
+    (if (gt sh (const i64 0)) (do (vec.free_u32 sh)) (do))
+    (bytes.free result)
+    (return (const unit)))
+
+  (fn anhttp2_hpack_result_status
+    (doc "0 = decoded OK, 1 = HPACK error, -1 = invalid handle.")
+    (params (result i64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (le result (const i64 0))
+      (do (return (const i64 -1)))
+      (do))
+    (return (cast wrap i64 (call carrier_get result (call hp_c_status)))))
+
+  (fn anhttp2_hpack_result_error
+    (doc "HPACK error code 0..7 (see ANHTTP2_HPACK_ERR_*); -1 for an invalid handle.")
+    (params (result i64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (if (le result (const i64 0))
+      (do (return (const i64 -1)))
+      (do))
+    (return (cast wrap i64 (call carrier_get result (call hp_c_err)))))
+
+  (fn anhttp2_hpack_result_header_count
+    (params (result i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (return (call carrier_get result (call hp_c_count))))
+
+  (fn anhttp2_hpack_result_table_bytes
+    (params (result i64))
+    (ret u64)
+    (effects alloc)
+    (export c)
+    (return (call carrier_get result (call hp_c_table))))
+
+  (fn hp_copy_header
+    (params (result i64) (idx u64) (is_val bool)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (le result (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let hc (call carrier_get result (call hp_c_count)))
+    (if (ge idx hc)
+      (do (return (call rc_no_header)))
+      (do))
+    (let bh (cast wrap i64 (call carrier_get result (call hp_c_body))))
+    (let sh (cast wrap i64 (call carrier_get result (call hp_c_spans))))
+    (if (or (le bh (const i64 0)) (le sh (const i64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let off (if is_val
+                (do (call hdr_value_off sh idx))
+                (do (call hdr_name_off sh idx))))
+    (let len (if is_val
+                (do (call hdr_value_len sh idx))
+                (do (call hdr_name_len sh idx))))
+    (return (call copy_from_bytes bh off len out cap out_len)))
+
+  (fn anhttp2_hpack_result_header_name
+    (doc "Copy header name at index idx into a caller buffer (see buffer semantics).")
+    (params (result i64) (idx u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call hp_copy_header result idx (const bool false) out cap out_len)))
+
+  (fn anhttp2_hpack_result_header_value
+    (doc "Copy header value at index idx into a caller buffer (see buffer semantics).")
+    (params (result i64) (idx u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call hp_copy_header result idx (const bool true) out cap out_len)))
+
+  ;; ------------------------------------------------------------------
+  ;; HPACK encoder handles
+  ;;
+  ;; The C handle is a 16-byte carrier holding the inner AnLang encoder
+  ;; state handle at offset 0.  Encoding on a small/queried buffer runs on a
+  ;; deep clone and swaps it in only when the copy succeeds, so size queries
+  ;; and BUFFER_TOO_SMALL calls never advance the dynamic table.
+  ;; ------------------------------------------------------------------
+
+  (fn enc_handle
+    (params (cw i64))
+    (ret i64)
+    (effects alloc)
+    (if (le cw (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (return (cast wrap i64 (bytes.load_u64_le cw (const u64 0) (const u64 0)))))
+
+  (fn anhttp2_hpack_encoder_new
+    (doc "Create an HPACK encoder with the given dynamic table capacity.")
+    (params (max_table_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let h (call hpack_enc_new max_table_size))
+    (if (le h (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let cw (bytes.new (const u64 16)))
+    (if (le cw (const i64 0))
+      (do
+        (call hpack_enc_free h)
+        (return (const i64 0)))
+      (do))
+    (let sl (bytes.set_len cw (const u64 16)))
+    (if (not sl)
+      (do
+        (bytes.free cw)
+        (call hpack_enc_free h)
+        (return (const i64 0)))
+      (do))
+    (let st (bytes.store_u64_le cw (const u64 0) (cast wrap u64 h)))
+    (if (not st)
+      (do
+        (bytes.free cw)
+        (call hpack_enc_free h)
+        (return (const i64 0)))
+      (do))
+    (return cw))
+
+  (fn anhttp2_hpack_encoder_free
+    (doc "Release an HPACK encoder handle (<= 0 is a no-op).")
+    (params (enc i64))
+    (ret unit)
+    (effects alloc)
+    (export c)
+    (if (le enc (const i64 0))
+      (do (return (const unit)))
+      (do))
+    (let ih (call enc_handle enc))
+    (if (gt ih (const i64 0))
+      (do (call hpack_enc_free ih))
+      (do))
+    (bytes.free enc)
+    (return (const unit)))
+
+  (fn anhttp2_hpack_encoder_set_table_size
+    (doc "Set the encoder dynamic table limit; the next block emits the required size update(s).")
+    (params (enc i64) (max_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call enc_handle enc))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call hpack_enc_set_table_size ih max_size)
+    (return (call rc_ok)))
+
+  (fn anhttp2_hpack_encoder_set_table_size_now
+    (doc "Set the encoder table limit without emitting a table size update on the next block.")
+    (params (enc i64) (max_size u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call enc_handle enc))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call hpack_enc_set_table_size_now ih max_size)
+    (return (call rc_ok)))
+
+  (fn anhttp2_hpack_encoder_set_huffman
+    (doc "Enable or disable Huffman coding for string literals (default enabled).")
+    (params (enc i64) (enabled bool))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call enc_handle enc))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (call hpack_enc_set_huffman ih enabled)
+    (return (call rc_ok)))
+
+  (fn hp_vec_word
+    (params (v i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 v i (const u32 0)))))
+
+  (fn hp_set_handle_word
+    (params (v i64) (pos u64) (hv i64))
+    (ret bool)
+    (effects alloc)
+    (let r1 (vec.set_u32_unchecked v pos (call handle_to_lo hv)))
+    (let r2 (vec.set_u32_unchecked v (add pos (const u64 1)) (call handle_to_hi hv)))
+    (drop r1) (drop r2)
+    (return (const bool true)))
+
+  (fn hp_get_handle_word
+    (params (v i64) (pos u64))
+    (ret i64)
+    (effects alloc)
+    (let lo (vec.get_u32_unchecked v pos))
+    (let hi (vec.get_u32_unchecked v (add pos (const u64 1))))
+    (return (call handle_from lo hi)))
+
+  (fn hp_clone_vec
+    (params (old i64))
+    (ret i64)
+    (effects alloc)
+    (if (le old (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let n (vec.len_u32 old))
+    (let nv (vec.new_u32 (add n (const u64 8))))
+    (if (le nv (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let ok (const bool true))
+    (let i (const u64 0))
+    (while (and ok (lt i n))
+      (do
+        (let w (cast wrap u32 (vec.get_u32 old i (const u32 0))))
+        (let pr (vec.push_u32 nv w))
+        (if (not pr) (do (set ok (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (if (not ok)
+      (do
+        (vec.free_u32 nv)
+        (return (const i64 0)))
+      (do))
+    (return nv))
+
+  (fn hp_clone_bytes
+    (params (old i64) (mincap u64))
+    (ret i64)
+    (effects alloc)
+    (if (le old (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let n (bytes.len old))
+    (let cap (add n mincap))
+    (let nb (bytes.new cap))
+    (if (le nb (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (if (gt n (const u64 0))
+      (do
+        (let view (bytes.as_string old (const u64 0) n))
+        (let ap (bytes.append_str nb view))
+        (if (not ap)
+          (do
+            (bytes.free nb)
+            (return (const i64 0)))
+          (do)))
+      (do))
+    (return nb))
+
+  (fn hp_enc_clone
+    (params (h i64))
+    (ret i64)
+    (effects alloc)
+    (if (le h (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let n (vec.len_u32 h))
+    (let nh (vec.new_u32 (add n (const u64 16))))
+    (if (le nh (const i64 0))
+      (do (return (const i64 0)))
+      (do))
+    (let ok (const bool true))
+    (let i (const u64 0))
+    (while (and ok (lt i n))
+      (do
+        (let w (cast wrap u32 (vec.get_u32 h i (const u32 0))))
+        (let pr (vec.push_u32 nh w))
+        (if (not pr) (do (set ok (const bool false))) (do))
+        (set i (add i (const u64 1)))))
+    (let nout (const i64 0))
+    (let nst (const i64 0))
+    (let nov (const i64 0))
+    (let nhv (const i64 0))
+    (let nscr (const i64 0))
+    (if ok
+      (do
+        (set nout (bytes.new (const u64 1024)))
+        (if (le nout (const i64 0)) (do (set ok (const bool false))) (do)))
+      (do))
+    (if ok
+      (do
+        (set nst (call hp_clone_bytes (call hp_get_handle_word h (const u64 10)) (const u64 128)))
+        (if (le nst (const i64 0)) (do (set ok (const bool false))) (do)))
+      (do))
+    (if ok
+      (do
+        (set nov (call hp_clone_vec (call hp_get_handle_word h (const u64 16))))
+        (if (le nov (const i64 0)) (do (set ok (const bool false))) (do)))
+      (do))
+    (if ok
+      (do
+        (set nhv (call hp_clone_vec (call hp_get_handle_word h (const u64 13))))
+        (if (le nhv (const i64 0)) (do (set ok (const bool false))) (do)))
+      (do))
+    (if ok
+      (do
+        (let oldscr (call hp_get_handle_word h (const u64 20)))
+        (if (gt oldscr (const i64 0))
+          (do
+            (set nscr (bytes.new (const u64 256)))
+            (if (le nscr (const i64 0)) (do (set ok (const bool false))) (do)))
+          (do)))
+      (do))
+    (if ok
+      (do
+        (let s1 (call hp_set_handle_word nh (const u64 8) nout))
+        (let s2 (call hp_set_handle_word nh (const u64 10) nst))
+        (let s3 (call hp_set_handle_word nh (const u64 16) nov))
+        (let s4 (call hp_set_handle_word nh (const u64 13) nhv))
+        (let s5 (call hp_set_handle_word nh (const u64 20) nscr))
+        (let s6 (call hp_set_handle_word nh (const u64 22) (const i64 0)))
+        (drop s1) (drop s2) (drop s3) (drop s4) (drop s5) (drop s6))
+      (do))
+    (if (not ok)
+      (do
+        (if (gt nout (const i64 0)) (do (bytes.free nout)) (do))
+        (if (gt nst (const i64 0)) (do (bytes.free nst)) (do))
+        (if (gt nov (const i64 0)) (do (vec.free_u32 nov)) (do))
+        (if (gt nhv (const i64 0)) (do (vec.free_u32 nhv)) (do))
+        (if (gt nscr (const i64 0)) (do (bytes.free nscr)) (do))
+        (vec.free_u32 nh)
+        (return (const i64 0)))
+      (do))
+    (return nh))
+
+  (fn raw_load_u64_at
+    (params (base (rawptr u8)) (off u64))
+    (ret u64)
+    (effects)
+    (safety unsafe)
+    (let addr (add (ptr.to_u64 base) off))
+    (let p (ptr.from_u64 u64 addr))
+    (return (ptr.load p)))
+
+  (fn raw_load_u32_at
+    (params (base (rawptr u8)) (off u64))
+    (ret u32)
+    (effects)
+    (safety unsafe)
+    (let addr (add (ptr.to_u64 base) off))
+    (let p (ptr.from_u64 u32 addr))
+    (return (ptr.load p)))
+
+  ;; Input header record layout (x86-64 System V):
+  ;;   +0  const uint8_t *name
+  ;;   +8  size_t name_len
+  ;;   +16 const uint8_t *value
+  ;;   +24 size_t value_len
+  ;;   +32 uint32_t flags  (bit 0 never-index, bit 1 without-index)
+  ;;   +36 uint32_t reserved
+  ;; Record size = 40 bytes.
+  (fn hpack_header_record_size (params) (ret u64) (effects) (return (const u64 40)))
+
+  (fn anhttp2_hpack_encode_headers
+    (doc "Encode a header array into one HPACK block in a caller buffer; returns 0 on success, a negative local code or -200-hpack_err.")
+    (params (enc i64) (headers (rawptr u8)) (count u64)
+            (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (ptr.is_null out_len)
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (ptr.store out_len (const u64 0))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let ih (call enc_handle enc))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (and (gt count (const u64 0)) (ptr.is_null headers))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (if (gt count (const u64 33554432))
+      (do (return (call rc_invalid_argument)))
+      (do))
+    (let hb (bytes.new (add (const u64 256) (mul count (const u64 32)))))
+    (let spans (vec.new_u32 (add (shl count (const u64 2)) (const u64 8))))
+    (let flags (vec.new_u32 (add count (const u64 8))))
+    (let ok (const bool true))
+    (if (or (le hb (const i64 0))
+            (or (le spans (const i64 0)) (le flags (const i64 0))))
+      (do (set ok (const bool false)))
+      (do))
+    (let i (const u64 0))
+    (let total (const u64 0))
+    (let rsize (call hpack_header_record_size))
+    (while (and ok (lt i count))
+      (do
+        (let rec (mul i rsize))
+        (let naddr (call raw_load_u64_at headers rec))
+        (let nlen (call raw_load_u64_at headers (add rec (const u64 8))))
+        (let vaddr (call raw_load_u64_at headers (add rec (const u64 16))))
+        (let vlen (call raw_load_u64_at headers (add rec (const u64 24))))
+        (let flg (cast wrap u64 (call raw_load_u32_at headers (add rec (const u64 32)))))
+        (if (gt flg (const u64 3))
+          (do (set ok (const bool false)))
+          (do))
+        (if (gt nlen (call max_input_len))
+          (do (set ok (const bool false)))
+          (do))
+        (if (gt vlen (call max_input_len))
+          (do (set ok (const bool false)))
+          (do))
+        (if (and (ne nlen (const u64 0)) (eq naddr (const u64 0)))
+          (do (set ok (const bool false)))
+          (do))
+        (if (and (ne vlen (const u64 0)) (eq vaddr (const u64 0)))
+          (do (set ok (const bool false)))
+          (do))
+        (if (gt (add total (add nlen vlen)) (const u64 4294967295))
+          (do (set ok (const bool false)))
+          (do))
+        (if ok
+          (do
+            (let noff (bytes.len hb))
+            (if (gt nlen (const u64 0))
+              (do
+                (let np (ptr.from_u64 u8 naddr))
+                (let apn (bytes.append_raw hb np nlen))
+                (if (not apn) (do (set ok (const bool false))) (do)))
+              (do))
+            (let voff (bytes.len hb))
+            (if (gt vlen (const u64 0))
+              (do
+                (let vp (ptr.from_u64 u8 vaddr))
+                (let apv (bytes.append_raw hb vp vlen))
+                (if (not apv) (do (set ok (const bool false))) (do)))
+              (do))
+            (let p1 (vec.push_u32 spans (cast wrap u32 noff)))
+            (let p2 (vec.push_u32 spans (cast wrap u32 nlen)))
+            (let p3 (vec.push_u32 spans (cast wrap u32 voff)))
+            (let p4 (vec.push_u32 spans (cast wrap u32 vlen)))
+            (let p5 (vec.push_u32 flags (cast wrap u32 flg)))
+            (if (not (and (and p1 p2) (and (and p3 p4) p5)))
+              (do (set ok (const bool false)))
+              (do))
+            (set total (add total (add nlen vlen))))
+          (do))
+        (set i (add i (const u64 1)))))
+    (if (not ok)
+      (do
+        (bytes.free hb)
+        (if (gt spans (const i64 0)) (do (vec.free_u32 spans)) (do))
+        (if (gt flags (const i64 0)) (do (vec.free_u32 flags)) (do))
+        (return (call rc_invalid_argument)))
+      (do))
+    (let body (bytes.as_string hb (const u64 0) (bytes.len hb)))
+    ;; Fast path: a caller buffer at least the worst-case bound (4 bytes per
+    ;; input byte plus fixed integer/prefix overhead per header) cannot be too
+    ;; small, so encode directly on the live state.
+    (let bound (add (add (mul total (const u64 4)) (mul count (const u64 64))) (const u64 320)))
+    (if (and (not (ptr.is_null out)) (ge cap bound))
+      (do
+        (let er (call hpack_enc_encode_flags ih body spans flags))
+        (let eok (get er ok))
+        (let edata (get er data))
+        (let eerr (get er err))
+        (drop er)
+        (if (not eok)
+          (do
+            (bytes.free hb)
+            (vec.free_u32 spans)
+            (vec.free_u32 flags)
+            (return (call rc_hpack_err (cast wrap u64 eerr))))
+          (do))
+        (let rc (call copy_from_string edata out cap out_len))
+        (bytes.free hb)
+        (vec.free_u32 spans)
+        (vec.free_u32 flags)
+        (return rc))
+      (do))
+    ;; Query/small buffer path: encode on a deep clone, swap it in only if
+    ;; the output copy succeeds.
+    (let cl (call hp_enc_clone ih))
+    (if (le cl (const i64 0))
+      (do
+        (bytes.free hb)
+        (vec.free_u32 spans)
+        (vec.free_u32 flags)
+        (return (call rc_no_memory)))
+      (do))
+    (let er2 (call hpack_enc_encode_flags cl body spans flags))
+    (let eok2 (get er2 ok))
+    (let edata2 (get er2 data))
+    (let eerr2 (get er2 err))
+    (drop er2)
+    (if (not eok2)
+      (do
+        (call hpack_enc_free cl)
+        (bytes.free hb)
+        (vec.free_u32 spans)
+        (vec.free_u32 flags)
+        (return (call rc_hpack_err (cast wrap u64 eerr2))))
+      (do))
+    (let rc2 (call copy_from_string edata2 out cap out_len))
+    (if (eq rc2 (const i64 0))
+      (do
+        (let sw (bytes.store_u64_le enc (const u64 0) (cast wrap u64 cl)))
+        (if sw
+          (do (call hpack_enc_free ih))
+          (do
+            (call hpack_enc_free cl)
+            (bytes.free hb)
+            (vec.free_u32 spans)
+            (vec.free_u32 flags)
+            (return (call rc_no_memory)))))
+      (do (call hpack_enc_free cl)))
+    (bytes.free hb)
+    (vec.free_u32 spans)
+    (vec.free_u32 flags)
+    (return rc2))
+
+  ;; ------------------------------------------------------------------
+  ;; Error names
+  ;; ------------------------------------------------------------------
+
+  (fn hpack_err_text
+    (params (code i64))
+    (ret string)
+    (effects)
+    (if (eq code (const i64 0)) (do (return "none")) (do))
+    (if (eq code (const i64 1)) (do (return "invalid integer prefix")) (do))
+    (if (eq code (const i64 2)) (do (return "invalid header index")) (do))
+    (if (eq code (const i64 3)) (do (return "invalid string literal")) (do))
+    (if (eq code (const i64 4)) (do (return "invalid Huffman coding")) (do))
+    (if (eq code (const i64 5)) (do (return "invalid table size update")) (do))
+    (if (eq code (const i64 6)) (do (return "header list size exceeded")) (do))
+    (if (eq code (const i64 7)) (do (return "invalid header semantics")) (do))
+    (return "unknown HPACK error"))
+
+  (fn anhttp2_hpack_error_name
+    (doc "Copy a human-readable HPACK error name (0..7) into out (buffer semantics).")
+    (params (code i64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (return (call copy_from_string (call hpack_err_text code) out cap out_len)))
+
+  (fn http2_err_text
+    (params (code i64))
+    (ret string)
+    (effects)
+    (if (eq code (const i64 0)) (do (return "NO_ERROR")) (do))
+    (if (eq code (const i64 1)) (do (return "PROTOCOL_ERROR")) (do))
+    (if (eq code (const i64 2)) (do (return "INTERNAL_ERROR")) (do))
+    (if (eq code (const i64 3)) (do (return "FLOW_CONTROL_ERROR")) (do))
+    (if (eq code (const i64 4)) (do (return "SETTINGS_TIMEOUT")) (do))
+    (if (eq code (const i64 5)) (do (return "STREAM_CLOSED")) (do))
+    (if (eq code (const i64 6)) (do (return "FRAME_SIZE_ERROR")) (do))
+    (if (eq code (const i64 7)) (do (return "REFUSED_STREAM")) (do))
+    (if (eq code (const i64 8)) (do (return "CANCEL")) (do))
+    (if (eq code (const i64 9)) (do (return "COMPRESSION_ERROR")) (do))
+    (if (eq code (const i64 10)) (do (return "CONNECT_ERROR")) (do))
+    (if (eq code (const i64 11)) (do (return "ENHANCE_YOUR_CALM")) (do))
+    (if (eq code (const i64 12)) (do (return "INADEQUATE_SECURITY")) (do))
+    (if (eq code (const i64 13)) (do (return "HTTP_1_1_REQUIRED")) (do))
+    (return "unknown error"))
+
+  (fn rc_text
+    (params (code i64))
+    (ret string)
+    (effects)
+    (if (eq code (const i64 -1)) (do (return "invalid argument")) (do))
+    (if (eq code (const i64 -2)) (do (return "no memory")) (do))
+    (if (eq code (const i64 -3)) (do (return "buffer too small")) (do))
+    (if (eq code (const i64 -4)) (do (return "header index out of range")) (do))
+    (if (lt code (const i64 -100))
+      (do
+        (let c (sub (const i64 -100) code))
+        (if (lt c (const i64 0))
+          (do (return "unknown error"))
+          (do))
+        (if (gt c (const i64 13))
+          (do (return "unknown error"))
+          (do))
+        (return (call http2_err_text c)))
+      (do))
+    (return "unknown error"))
+
+  (fn anhttp2_error_name
+    (doc "Copy a human-readable name for local negative codes or HTTP/2 error codes 0..13 into out (buffer semantics).")
+    (params (code i64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (if (lt code (const i64 0))
+      (do (return (call copy_from_string (call rc_text code) out cap out_len)))
+      (do))
+    (return (call copy_from_string (call http2_err_text code) out cap out_len)))
+)
