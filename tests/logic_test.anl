@@ -15,7 +15,7 @@
           hp_err_huffman hp_err_table_update hp_err_list_size
           hdr_count hdr_name hdr_value))
   (import "../src/huffman.anl"
-    (only huffman_encode huffman_decode))
+    (only huffman_encode huffman_decode huffman_decode_into))
   (import "../src/hpack.anl"
     (only hpack_dec_new hpack_dec_free hpack_dec_decode
           hpack_dec_set_max_table_size hpack_dec_set_max_header_list_size
@@ -87,6 +87,20 @@
     (let d4 (call huffman_decode hx4 (const u64 0) (const u64 4)))
     (call assert_eq_bool (get d4 ok) (const bool false))
     (drop d4) (drop hx4)
+    ;; caller-provided output buffer, reused across decodes
+    (let ox1 (call hex_decode "1c64"))
+    (let ox2 (call hex_decode "f1e3c2e5f23a6ba0ab90f4ff"))
+    (let ob (bytes.new (const u64 64)))
+    (let ok1 (call huffman_decode_into ob ox1 (const u64 0) (const u64 2)))
+    (call assert_eq_bool ok1 (const bool true))
+    (call assert_eq_u64 (bytes.len ob) (const u64 3))
+    (call assert_eq_string (bytes.to_string ob) "abc")
+    (let ok2 (call huffman_decode_into ob ox2 (const u64 0) (const u64 12)))
+    (call assert_eq_bool ok2 (const bool true))
+    (call assert_eq_u64 (bytes.len ob) (const u64 15))
+    (call assert_eq_string (bytes.to_string ob) "www.example.com")
+    (bytes.free ob)
+    (drop ox1) (drop ox2)
     (return (const unit)))
 
   (fn test_hpack_dec_requests
