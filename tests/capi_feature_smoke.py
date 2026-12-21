@@ -29,6 +29,14 @@ class Origin(ctypes.Structure):
     _fields_ = [("data", u8p), ("len", c_sz)]
 
 
+class Event(ctypes.Structure):
+    _fields_ = [
+        ("type", i64), ("stream", u64), ("flags", u64), ("len", u64),
+        ("aux1", u64), ("aux2", u64), ("aux3", u64), ("user_data", u64),
+        ("header_count", u64), ("setting_count", u64),
+    ]
+
+
 class FeatureCapi(base.DriverCapi):
     def __init__(self, path):
         super().__init__(path)
@@ -87,6 +95,38 @@ class FeatureCapi(base.DriverCapi):
         self.priority_parse = bind(
             "anhttp2_priority_parse", i64,
             [u8p, c_sz, ctypes.POINTER(u32), ctypes.POINTER(u32)])
+        self.event_data_view = bind(
+            "anhttp2_conn_event_data_view", i64,
+            [i64, c_sz, ctypes.POINTER(u64), ctypes.POINTER(u64)])
+        self.event_header_view = bind(
+            "anhttp2_conn_event_header_view", i64,
+            [i64, c_sz, c_sz, c_bool, ctypes.POINTER(u64),
+             ctypes.POINTER(u64)])
+        self.event_get = bind(
+            "anhttp2_conn_event_get", i64,
+            [i64, c_sz, ctypes.POINTER(Event)])
+        self.events_get = bind(
+            "anhttp2_conn_events_get", i64,
+            [i64, c_sz, ctypes.POINTER(Event), c_sz, szp])
+        self.frame_parse = bind(
+            "anhttp2_frame_parse", i64, [u8p, c_sz, u64, u64])
+        self.frame_result_free = bind(
+            "anhttp2_frame_result_free", None, [i64])
+        self.frame_data_view = bind(
+            "anhttp2_frame_data_view", i64,
+            [i64, ctypes.POINTER(u64), ctypes.POINTER(u64)])
+        self.hpack_decode_block = bind(
+            "anhttp2_hpack_decode_block", i64, [i64, u8p, c_sz])
+        self.hpack_result_free = bind(
+            "anhttp2_hpack_result_free", None, [i64])
+        self.hpack_result_count = bind(
+            "anhttp2_hpack_result_header_count", u64, [i64])
+        self.hpack_result_name_view = bind(
+            "anhttp2_hpack_result_header_name_view", i64,
+            [i64, c_sz, ctypes.POINTER(u64), ctypes.POINTER(u64)])
+        self.hpack_result_value_view = bind(
+            "anhttp2_hpack_result_header_value_view", i64,
+            [i64, c_sz, ctypes.POINTER(u64), ctypes.POINTER(u64)])
 
     def submit_data_padded(self, conn, stream, data, end_stream, padded, pad_len):
         buf = ctypes.create_string_buffer(data) if data else None
@@ -588,6 +628,96 @@ def test_stream_events_user_data(c):
     c.conn_free(cli); c.conn_free(srv); c.conn_free(cli2); c.conn_free(srv2)
 
 
+def test_views_and_batch(c):
+    cli, srv = c.pair()
+    hdr = raw_request(c, b"/view") + [(b"x-test", b"value-123")]
+    arr, refs = c.headers(hdr)
+    sid = c_sz(0)
+    check(c.conn_submit_request(cli, arr, len(hdr), False,
+                                ctypes.byref(sid)) == OK, "submit view req")
+    rc, _, ec, _, evs = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0 and ec == 0 and evs and evs[0]["type"] == 2,
+          "server view request")
+    # Borrowed header views (materialized once into connection scratch).
+    p = u64(0)
+    n = u64(0)
+    check(c.event_header_view(srv, 0, 2, False, ctypes.byref(p),
+                              ctypes.byref(n)) == OK and
+          bytes((ctypes.c_ubyte * n.value).from_address(p.value)) == b":path",
+          "borrowed header name view")
+    check(c.event_header_view(srv, 0, 2, True, ctypes.byref(p),
+                              ctypes.byref(n)) == OK and
+          bytes((ctypes.c_ubyte * n.value).from_address(p.value)) == b"/view",
+          "borrowed header value view")
+    # Batch event read.
+    ev = Event()
+    check(c.event_get(srv, 0, ctypes.byref(ev)) == OK and ev.type == 2 and
+          ev.stream == sid.value and ev.header_count == len(hdr) and
+          ev.setting_count == 0, "single event get")
+    evs_arr = (Event * 4)()
+    cnt = c_sz(0)
+    check(c.events_get(srv, 0, evs_arr, 4, ctypes.byref(cnt)) == OK and
+          cnt.value == len(evs), "batch events get count")
+    check(all(evs_arr[i].type == evs[i]["type"] for i in range(cnt.value)),
+          "batch events types")
+    # DATA borrowed view from last feed buffer.
+    check(c.submit_data(cli, sid.value, b"payload-view", True) == 12,
+          "client data view")
+    rc, _, ec, _, evs = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0 and ec == 0 and evs and evs[0]["type"] == 1,
+          "server data view event")
+    check(c.event_data_view(srv, 0, ctypes.byref(p), ctypes.byref(n)) == OK and
+          n.value == 12 and
+          bytes((ctypes.c_ubyte * n.value).from_address(p.value)) ==
+          b"payload-view", "borrowed DATA view")
+    # Internal split-feed DATA event materializes into connection scratch.
+    cli2, srv2 = c.pair()
+    arr2, refs2 = c.headers(raw_request(c, b"/split"))
+    sid2 = c_sz(0)
+    c.conn_submit_request(cli2, arr2, 4, False, ctypes.byref(sid2))
+    w_req = c.poll_all(cli2)
+    # Feed request split across bytes so DATA arrives via internal buffer.
+    for k in range(0, len(w_req), 3):
+        c.feed_events(srv2, w_req[k:k + 3])
+    check(c.submit_data(cli2, sid2.value, b"split-data", False) == 10,
+          "submit split data")
+    w_data = c.poll_all(cli2)
+    got = None
+    for k in range(len(w_data)):
+        rc, _, ec, _, evs = c.feed_events(srv2, w_data[k:k + 1])
+        check(rc == 0 and ec == 0, "split byte feed ok")
+        for e in evs:
+            if e["type"] == 1:
+                got = e["data"]
+    check(got == b"split-data", "split DATA event data")
+    # Frame data borrowed view.
+    frame_bytes = w_data
+    buf = ctypes.create_string_buffer(frame_bytes)
+    r = c.frame_parse(ctypes.cast(buf, u8p), len(frame_bytes), 16384, 1)
+    check(r > 0, "frame parse for view")
+    check(c.frame_data_view(r, ctypes.byref(p), ctypes.byref(n)) == OK and
+          n.value == 10 and
+          bytes((ctypes.c_ubyte * n.value).from_address(p.value)) ==
+          b"split-data", "frame data borrowed view")
+    c.frame_result_free(r)
+    # HPACK result borrowed header views.
+    dec = c.hpack_dec_new(4096)
+    check(dec > 0, "hpack dec for view")
+    blk = bytes.fromhex("828644022f6141882f91d35d055c87a7")
+    bb = ctypes.create_string_buffer(blk)
+    hr = c.hpack_decode_block(dec, ctypes.cast(bb, u8p), len(blk))
+    check(hr > 0 and c.hpack_result_count(hr) == 4, "hpack result view setup")
+    check(c.hpack_result_name_view(hr, 0, ctypes.byref(p), ctypes.byref(n)) ==
+          OK and bytes((ctypes.c_ubyte * n.value).from_address(p.value)) ==
+          b":method", "hpack header name view")
+    check(c.hpack_result_value_view(hr, 3, ctypes.byref(p), ctypes.byref(n)) ==
+          OK and bytes((ctypes.c_ubyte * n.value).from_address(p.value)) ==
+          b"example.com", "hpack header value view")
+    c.hpack_result_free(hr)
+    c.hpack_dec_free(dec)
+    c.conn_free(cli); c.conn_free(srv); c.conn_free(cli2); c.conn_free(srv2)
+
+
 def main():
     c = FeatureCapi(LIB)
     test_extended_connect(c)
@@ -598,6 +728,7 @@ def main():
     test_settings_timeout(c)
     test_extension_frames(c)
     test_stream_events_user_data(c)
+    test_views_and_batch(c)
     print(f"capi_feature_smoke: {base.CASES} checks PASS")
     return 0
 

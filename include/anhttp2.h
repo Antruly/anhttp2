@@ -138,6 +138,10 @@ int64_t anhttp2_frame_payload(anhttp2_frame_result result, uint8_t *out,
                               size_t cap, size_t *out_len);
 int64_t anhttp2_frame_data(anhttp2_frame_result result, uint8_t *out,
                            size_t cap, size_t *out_len);
+int64_t anhttp2_frame_payload_view(anhttp2_frame_result result,
+                                   const uint8_t **ptr, size_t *len);
+int64_t anhttp2_frame_data_view(anhttp2_frame_result result,
+                                const uint8_t **ptr, size_t *len);
 
 /*
  * Frame builders. All copy into a caller buffer using the buffer semantics
@@ -263,6 +267,12 @@ int64_t anhttp2_hpack_result_header_name(anhttp2_hpack_result result, size_t idx
 int64_t anhttp2_hpack_result_header_value(anhttp2_hpack_result result, size_t idx,
                                           uint8_t *out, size_t cap,
                                           size_t *out_len);
+int64_t anhttp2_hpack_result_header_name_view(anhttp2_hpack_result result,
+                                              size_t idx, const uint8_t **ptr,
+                                              size_t *len);
+int64_t anhttp2_hpack_result_header_value_view(anhttp2_hpack_result result,
+                                               size_t idx, const uint8_t **ptr,
+                                               size_t *len);
 
 anhttp2_hpack_encoder anhttp2_hpack_encoder_new(uint64_t max_table_size);
 void anhttp2_hpack_encoder_free(anhttp2_hpack_encoder enc);
@@ -424,6 +434,28 @@ uint64_t anhttp2_conn_event_setting_value(anhttp2_conn conn, size_t i,
                                           size_t j);
 uint64_t anhttp2_conn_event_ping_opaque(anhttp2_conn conn, size_t i);
 uint64_t anhttp2_conn_event_stream_user_data(anhttp2_conn conn, size_t i);
+int64_t anhttp2_conn_event_data_view(anhttp2_conn conn, size_t i,
+                                     const uint8_t **ptr, size_t *len);
+int64_t anhttp2_conn_event_header_view(anhttp2_conn conn, size_t i, size_t j,
+                                       bool is_value, const uint8_t **ptr,
+                                       size_t *len);
+typedef struct anhttp2_event {
+    int64_t type;
+    uint64_t stream;
+    uint64_t flags;
+    uint64_t len;
+    uint64_t aux1;
+    uint64_t aux2;
+    uint64_t aux3;
+    uint64_t user_data;
+    uint64_t header_count;
+    uint64_t setting_count;
+} anhttp2_event;
+int64_t anhttp2_conn_event_get(anhttp2_conn conn, size_t i,
+                               anhttp2_event *event);
+int64_t anhttp2_conn_events_get(anhttp2_conn conn, size_t start,
+                                anhttp2_event *events, size_t max,
+                                size_t *count_out);
 int64_t anhttp2_conn_set_options(anhttp2_conn conn, uint64_t flags);
 uint64_t anhttp2_conn_get_options(anhttp2_conn conn);
 int64_t anhttp2_conn_stream_set_user_data(anhttp2_conn conn, uint64_t stream_id,
