@@ -500,10 +500,48 @@
         (set i (add i (const u64 1)))))
     (vec.free_u32 old)
     (call cset_handle h (const u64 42) nv)
+    (call cset h (const u64 110) (const u32 0))
     (return (const unit)))
 
-  (fn sh_insert
-    (params (h i64) (id u64) (slot u64))
+  (fn sh_compact
+    (doc "Rebuild the stream hash table at the same size to clear tombstones.")
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let old (call cget_handle h (const u64 42)))
+    (let sz (vec.len_u32 old))
+    (let nv (vec.new_u32 sz))
+    (let r1 (vec.reserve_u32 nv sz))
+    (let l1 (vec.set_len_u32 nv sz))
+    (let f1 (vec.fill_u32 nv (const u64 0) (const u32 0) sz))
+    (drop r1) (drop l1) (drop f1)
+    (let mask (sub sz (const u64 1)))
+    (let sv (call cget_handle h (const u64 24)))
+    (let n (call st_count h))
+    (let i (const u64 0))
+    (while (lt i n)
+      (do
+        (let sid (cast wrap u64 (vec.get_u32 sv (mul i (const u64 12)) (const u32 0))))
+        (let b (band (mul sid (const u64 2654435761)) mask))
+        (let placed (const bool false))
+        (while (not placed)
+          (do
+            (let v (vec.get_u32 nv b (const u32 0)))
+            (if (eq v (const u32 0))
+              (do
+                (let wr (vec.set_u32_unchecked nv b (cast wrap u32 (add i (const u64 1)))))
+                (drop wr)
+                (set placed (const bool true)))
+              (do (set b (band (add b (const u64 1)) mask))))))
+        (set i (add i (const u64 1)))))
+    (vec.free_u32 old)
+    (call cset_handle h (const u64 42) nv)
+    (call cset h (const u64 110) (const u32 0))
+    (return (const unit)))
+
+  (fn sh_ensure
+    (doc "Grow or compact the stream hash table before inserting a new stream.")
+    (params (h i64))
     (ret unit)
     (effects alloc)
     (let n (call st_count h))
@@ -511,14 +549,25 @@
     (let sz0 (vec.len_u32 sh0))
     (if (gt (mul (add n (const u64 1)) (const u64 10)) (mul sz0 (const u64 7)))
       (do (call sh_grow h))
-      (do))
+      (do
+        (let tombs (cast wrap u64 (call cget h (const u64 110))))
+        (if (gt (mul tombs (const u64 4)) sz0)
+          (do (call sh_compact h))
+          (do))))
+    (return (const unit)))
+
+  (fn sh_insert
+    (params (h i64) (id u64) (slot u64))
+    (ret unit)
+    (effects alloc)
     (let sh (call cget_handle h (const u64 42)))
     (let sz (vec.len_u32 sh))
     (let mask (sub sz (const u64 1)))
     (let b (band (mul id (const u64 2654435761)) mask))
     (let placed (const bool false))
     (let firsttomb (const u64 18446744073709551615))
-    (while (not placed)
+    (let probes (const u64 0))
+    (while (and (not placed) (lt probes sz))
       (do
         (let v (vec.get_u32 sh b (const u32 0)))
         (if (eq v (const u32 0))
@@ -526,6 +575,11 @@
             (let dst (if (eq firsttomb (const u64 18446744073709551615)) b firsttomb))
             (let wr (vec.set_u32 sh dst (cast wrap u32 (add slot (const u64 1)))))
             (drop wr)
+            (if (ne firsttomb (const u64 18446744073709551615))
+              (do
+                (let tb (cast wrap u64 (call cget h (const u64 110))))
+                (call cset h (const u64 110) (cast wrap u32 (sub tb (const u64 1)))))
+              (do))
             (set placed (const bool true)))
           (do
             (if (eq v (const u32 4294967295))
@@ -534,7 +588,19 @@
                   (do (set firsttomb b))
                   (do)))
               (do))
-            (set b (band (add b (const u64 1)) mask))))))
+            (set b (band (add b (const u64 1)) mask))
+            (set probes (add probes (const u64 1)))))))
+    (if (not placed)
+      (do
+        (let dst2 (if (eq firsttomb (const u64 18446744073709551615)) b firsttomb))
+        (let wr2 (vec.set_u32 sh dst2 (cast wrap u32 (add slot (const u64 1)))))
+        (drop wr2)
+        (if (ne firsttomb (const u64 18446744073709551615))
+          (do
+            (let tb2 (cast wrap u64 (call cget h (const u64 110))))
+            (call cset h (const u64 110) (cast wrap u32 (sub tb2 (const u64 1)))))
+          (do)))
+      (do))
     (return (const unit)))
 
   (fn sh_remove
@@ -563,6 +629,8 @@
                   (do
                     (let wr (vec.set_u32_unchecked sh b (const u32 4294967295)))
                     (drop wr)
+                    (let tb (cast wrap u64 (call cget h (const u64 110))))
+                    (call cset h (const u64 110) (cast wrap u32 (add tb (const u64 1))))
                     (set done (const bool true)))
                   (do))))))
         (set b (band (add b (const u64 1)) mask))
@@ -688,6 +756,7 @@
     (params (h i64) (id u64) (state u64) (recv_win u64) (send_win i64))
     (ret u64)
     (effects alloc)
+    (call sh_ensure h)
     (let sv (call cget_handle h (const u64 24)))
     (let slot (call st_count h))
     (let oldlen (vec.len_u32 sv))

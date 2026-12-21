@@ -39,7 +39,7 @@ LIBSRC := src/capi.anl src/model.anl src/tables.anl src/huffman.anl \
 
 .PHONY: all prepare check build build-baseline build-diff build-bench \
         test diff-test split-test bench lib capi-smoke capi-test \
-        capi-driver-test capi-feature-test capi-leak-test bench-capi clean
+        capi-driver-test capi-feature-test capi-leak-test bench-capi bench-flow build-flow-bench clean
 
 all: build
 
@@ -140,6 +140,14 @@ capi-leak-test: lib
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_leak_test.c \
 		-L$(BUILD) -lanhttp2 -Wl,-rpath,'$$ORIGIN' -o $(BUILD)/capi_leak_test
 	./$(BUILD)/capi_leak_test
+
+build-flow-bench: lib prepare
+	$(CC) -std=c11 -O3 -Iinclude $(NGHTTP2_INCS) tests/bench/bench_flow.c \
+		-L$(BUILD) -lanhttp2 $(NGHTTP2_LIB) -lm -Wl,-rpath,'$$ORIGIN' \
+		-o $(BUILD)/bench_flow
+
+bench-flow: build-flow-bench
+	python3 tests/bench/run_flow_bench.py
 
 bench-capi: lib prepare
 	$(CC) -O3 -g -fno-ipa-cp -fno-ipa-cp-clone -Iinclude tests/bench/bench_capi.c \
