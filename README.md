@@ -43,7 +43,10 @@ and hidi/hpack.
 make check
 make build
 make test          # logic_test, RFC vectors, diff, split, fuzz
+make lib           # C ABI shared library build/libanhttp2.so
+make capi-test     # C ABI ctypes smoke + C11 smoke
 make bench         # five-column alternating benchmark (needs dev references)
+make bench-capi    # C ABI microbenchmark on the same message bundle
 ```
 
 The default toolchain paths point at the local AnLangCode checkout
@@ -138,6 +141,25 @@ returned as pinned slices so offsets remain valid. Header events merge
 HEADERS/PUSH_PROMISE plus CONTINUATION into one decoded list; HPACK errors are
 connection `COMPRESSION_ERROR`, semantic errors are stream `PROTOCOL_ERROR`.
 
+### C ABI (`include/anhttp2.h`, `src/capi.anl`)
+
+`make lib` builds `build/libanhttp2.so` exporting 88 `anhttp2_*` C symbols for
+C/C++ consumers (for example a libuvcpp HTTP/2 layer): HPACK decoder/encoder
+handles with result accessors and table size updates, a per-header flags
+variant `hpack_enc_encode_flags` for never-indexed/sensitive and without-index
+headers, frame parsing with field/settings/payload accessors and builders for
+all standard frames plus unknown frames, and the receive-side connection state
+machine (`conn_new`/`conn_feed` events for DATA, HEADERS, SETTINGS, PING,
+GOAWAY, PRIORITY, RST_STREAM, WINDOW_UPDATE, unknown and stream errors, plus
+stream state/window/local-stream helpers). Outputs use the anhttp1/anjson
+caller-buffer contract (size query, `BUFFER_TOO_SMALL` + required length,
+optional NUL), and `anhttp2_error_name`/`anhttp2_hpack_error_name` name codes.
+Handles are single-threaded; the AnLang runtime has unlocked global allocation
+state, so isolate runtimes per thread or lock externally. `ldd` depends only on
+libc. The receive-side API has no outgoing byte queue or send-side stream state;
+see [docs/C_API.md](docs/C_API.md) for ownership, error codes, the full symbol
+list and libuvcpp integration gaps.
+
 ## Compliance and testing
 
 - `tests/logic_test.anl`: RFC 7541 Appendix C encode/decode byte assertions,
@@ -155,8 +177,13 @@ connection `COMPRESSION_ERROR`, semantic errors are stream `PROTOCOL_ERROR`.
   plus byte-by-byte feeding (744 split feeds, all identical).
 - `tests/fuzz_test.py`: 301 random connection streams split-equivalent, 1500
   random HPACK blocks, 600 Huffman round trips, 800 random Huffman inputs.
+- `tests/capi_smoke.py` (ctypes, 14,611 checks) and `tests/capi_c_smoke.c`
+  (89 checks): HPACK vectors/errors/table updates/flags, frame parse/build
+  roundtrips and error paths, connection events/split/preface/stream/window
+  behaviour, invalid handles and buffer semantics; HPACK and frame results are
+  cross-checked against the existing `build/anhttp2` CLI paths.
 - See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for the whitelist, RFC citations
-  and known limitations.
+  and known limitations; C ABI details are in [docs/C_API.md](docs/C_API.md).
 
 ## Benchmarks
 
@@ -167,7 +194,9 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 `frame_parse_small`, `data_16k`, `request_stream`, `headers_block`.
 
 Round-5 results (3 x 15 alternating rounds, `taskset -c 0`, median/min) are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). anhttp2 native beats nghttp2 on all
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md); a separate C ABI microbenchmark
+(`make bench-capi`, C ABI ns/op and Callgrind Ir/op, not an HttpArena result)
+is recorded there as well. anhttp2 native beats nghttp2 on all
 nine workloads by **1.74x-6.81x** and hidi on all nine by **1.42x-4.39x**.
 `data_16k` is **172.8 ns** (3.87x nghttp2, **1.62x hidi**): the benchmark holds
 the frame in a reusable `bytes` buffer and feeds its `bytes.data_addr` base to

@@ -40,6 +40,25 @@ Entries are generated from conventional commit subjects.
 - `huffman_decode_into(out_bytes, s, off, len)`: decode into a caller-owned
   reusable `bytes` buffer; benchmark `into` mode (`tests/bench/run_into.py`)
   reports its timing and peak RSS alongside the string-returning API.
+- C ABI shared library (`include/anhttp2.h`, `src/capi.anl`, `make lib` ->
+  `build/libanhttp2.so`, 88 exported `anhttp2_*` symbols, libc-only `ldd`):
+  HPACK decoder/encoder handles with result accessors, table/list-size limits,
+  table size updates, Huffman toggle and header never-index/without-index
+  flags (additive `hpack_enc_encode_flags` in `src/hpack.anl`); frame parse
+  results with field/settings/payload accessors and builders for all standard
+  frame types plus unknown frames; receive-side connection feed/event/stream/
+  window/preface helpers; caller-buffer semantics (size query,
+  `BUFFER_TOO_SMALL` + required length, optional NUL) and error names.
+  Handles are single-threaded with documented runtime isolation requirements;
+  receive-only send-side gaps are listed in `docs/C_API.md`.
+- C ABI tests and microbenchmark: `tests/capi_smoke.py` (ctypes, 14,611 checks
+  with CLI cross-checks), `tests/capi_c_smoke.c` (C11, 89 checks),
+  `make capi-smoke` / `make capi-test`, and `make bench-capi`
+  (`tests/bench/bench_capi.c` + `bench_capi.py`, ns/op and Callgrind Ir/op on
+  the existing message bundle; C ABI microbenchmark, not an HttpArena result).
+- Documentation: `docs/C_API.md` (API, ownership, framing, thread safety and
+  libuvcpp/HttpArena integration gaps) and C ABI benchmark results in
+  `docs/BENCHMARKS.md`.
 - Repository rules and documentation aligned with the AnLang repositories.
 
 ### Changed
