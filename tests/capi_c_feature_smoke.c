@@ -35,6 +35,14 @@ int main(void) {
     CHECK(cli > 0 && srv > 0, "conn new");
     CHECK(anhttp2_conn_set_options(cli, ANHTTP2_OPT_STREAM_CLOSE_EVENTS) ==
               0 && anhttp2_conn_get_options(cli) == 1, "options");
+    CHECK(anhttp2_conn_set_options(cli, ANHTTP2_OPT_SPLIT_COOKIE) == 0 &&
+              anhttp2_conn_get_options(cli) == 2, "split cookie option");
+    CHECK(anhttp2_conn_set_auto(cli, 31) == 0 &&
+              anhttp2_conn_get_auto(cli) == 31, "auto rst flag");
+    CHECK(anhttp2_conn_set_stream_priority(cli, 1, 0, 0) < 0 &&
+              anhttp2_conn_get_stream_priority(cli, 1, &u, &inc) < 0 &&
+              anhttp2_conn_set_stream_priority(cli, 1, 8, 0) < 0,
+          "priority scheduling rejects invalid/unknown stream");
     CHECK(anhttp2_conn_set_local_setting(srv, 8, 1) == 0 &&
               anhttp2_conn_local_setting(srv, 8) == 1, "setting 8");
     CHECK(anhttp2_conn_set_local_setting(srv, 8, 2) == -101,

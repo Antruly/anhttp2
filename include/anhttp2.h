@@ -362,7 +362,8 @@ typedef enum anhttp2_event_type {
 } anhttp2_event_type;
 
 enum anhttp2_conn_options {
-    ANHTTP2_OPT_STREAM_CLOSE_EVENTS = 1u << 0
+    ANHTTP2_OPT_STREAM_CLOSE_EVENTS = 1u << 0,
+    ANHTTP2_OPT_SPLIT_COOKIE = 1u << 1
 };
 
 typedef enum anhttp2_stream_state {
@@ -488,7 +489,8 @@ enum anhttp2_auto_flags {
     ANHTTP2_AUTO_SETTINGS_ACK = 1u << 0,
     ANHTTP2_AUTO_PING_ACK = 1u << 1,
     ANHTTP2_AUTO_WINDOW_UPDATE = 1u << 2,
-    ANHTTP2_AUTO_GOAWAY = 1u << 3
+    ANHTTP2_AUTO_GOAWAY = 1u << 3,
+    ANHTTP2_AUTO_RST_STREAM = 1u << 4
 };
 
 enum anhttp2_conn_state_flags {
@@ -545,6 +547,12 @@ int64_t anhttp2_conn_submit_window_update(anhttp2_conn conn,
 int64_t anhttp2_conn_submit_priority(anhttp2_conn conn, uint64_t stream_id,
                                      bool exclusive, uint64_t dependency,
                                      uint64_t weight);
+/* RFC 9218 outbound DATA scheduling: urgency 0..7 (lower first), incremental 0/1. */
+int64_t anhttp2_conn_set_stream_priority(anhttp2_conn conn, uint64_t stream_id,
+                                         uint64_t urgency, uint64_t incremental);
+int64_t anhttp2_conn_get_stream_priority(anhttp2_conn conn, uint64_t stream_id,
+                                         uint32_t *urgency_out,
+                                         uint32_t *incremental_out);
 
 /* Request/response/trailer headers and DATA submission. */
 int64_t anhttp2_conn_submit_headers(anhttp2_conn conn, uint64_t stream_id,

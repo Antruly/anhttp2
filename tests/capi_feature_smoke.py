@@ -95,6 +95,11 @@ class FeatureCapi(base.DriverCapi):
         self.priority_parse = bind(
             "anhttp2_priority_parse", i64,
             [u8p, c_sz, ctypes.POINTER(u32), ctypes.POINTER(u32)])
+        self.conn_set_stream_priority = bind(
+            "anhttp2_conn_set_stream_priority", i64, [i64, u64, u64, u64])
+        self.conn_get_stream_priority = bind(
+            "anhttp2_conn_get_stream_priority", i64,
+            [i64, u64, ctypes.POINTER(u32), ctypes.POINTER(u32)])
         self.event_data_view = bind(
             "anhttp2_conn_event_data_view", i64,
             [i64, c_sz, ctypes.POINTER(u64), ctypes.POINTER(u64)])
@@ -442,6 +447,27 @@ def test_1xx_cookie_duplicates(c):
     check(rc == 0 and any(e["type"] == 11 and e["aux1"] == 1 for e in evs),
           "1xx END_STREAM stream error")
     c.conn_free(cli); c.conn_free(srv)
+    # Opt-in RFC 9113 8.2.3 cookie splitting; default keeps one field.
+    cli, srv = c.pair()
+    hdr = raw_request(c, b"/cookie") + [(b"cookie", b"a=1; b=2; c=3")]
+    arr, refs = c.headers(hdr)
+    sid = c_sz(0)
+    check(c.conn_submit_request(cli, arr, len(hdr), True,
+                                ctypes.byref(sid)) == OK, "cookie default")
+    rc, _, _, _, evs = c.feed_events(srv, c.poll_all(cli))
+    cookies = [v for k, v in evs[0]["headers"] if k == b"cookie"]
+    check(rc == 0 and cookies == [b"a=1; b=2; c=3"],
+          "cookie not split by default")
+    check(c.conn_set_options(cli, 2) == OK and
+          c.conn_get_options(cli) == 2, "split cookie option")
+    sid2 = c_sz(0)
+    check(c.conn_submit_request(cli, arr, len(hdr), True,
+                                ctypes.byref(sid2)) == OK, "cookie split")
+    rc, _, _, _, evs = c.feed_events(srv, c.poll_all(cli))
+    cookies = [v for k, v in evs[0]["headers"] if k == b"cookie"]
+    check(rc == 0 and cookies == [b"a=1", b"b=2", b"c=3"],
+          "cookie split into separate header fields")
+    c.conn_free(cli); c.conn_free(srv)
 
 
 def test_goaway_drain(c):
@@ -744,6 +770,130 @@ def test_closed_stream_classification(c):
     c.conn_free(cli); c.conn_free(srv)
 
 
+
+def wu_frame(stream, inc):
+    return (b"\x00\x00\x04\x08\x00" +
+            struct.pack(">II", stream & 0x7fffffff, inc & 0x7fffffff))
+
+
+def test_priority_scheduling(c):
+    cli, srv = c.pair(client_iw=1024, auto_cli=0, auto_srv=0)
+    s1, _ = feed_request(c, cli, srv, b"/prio1", end_stream=True)
+    s2, _ = feed_request(c, cli, srv, b"/prio2", end_stream=True)
+    rarr, rrefs = c.headers([(b":status", b"200")])
+    check(c.conn_submit_response(srv, s1, rarr, 1, False) == OK,
+          "prio resp 1")
+    check(c.conn_submit_response(srv, s2, rarr, 1, False) == OK,
+          "prio resp 2")
+    check(c.conn_set_stream_priority(srv, s1, 1, 0) == OK,
+          "prio set s1")
+    check(c.conn_set_stream_priority(srv, s2, 7, 0) == OK,
+          "prio set s2")
+    u = u32(9); inc = u32(9)
+    check(c.conn_get_stream_priority(srv, s1, ctypes.byref(u),
+                                     ctypes.byref(inc)) == OK and
+          u.value == 1 and inc.value == 0, "prio get s1")
+    check(c.conn_set_stream_priority(srv, s1, 8, 0) < 0 and
+          c.conn_set_stream_priority(srv, s1, 0, 2) < 0,
+          "prio set rejects out-of-range")
+    check(c.conn_set_stream_priority(srv, 99, 0, 0) < 0,
+          "prio set rejects unknown stream")
+    # s2 submitted first (higher urgency number = lower priority), s1 second.
+    check(c.submit_data(srv, s2, b"B" * 3000, True) == 3000,
+          "prio data s2")
+    check(c.submit_data(srv, s1, b"A" * 3000, True) == 3000,
+          "prio data s1")
+    first = c.parse_frames(c.poll_all(srv))
+    d0 = [f for f in first if f[0] == 0]
+    check([f[2] for f in d0] == [s2, s1] and
+          all(len(f[3]) == 1024 for f in d0), "initial chunks in submit order")
+    rc, _, ec, _, _ = c.feed_events(srv, wu_frame(s1, 2048) +
+                                    wu_frame(s2, 2048))
+    check(rc == 0 and ec == 0, "prio feed window updates")
+    second = c.parse_frames(c.poll_all(srv))
+    d1 = [f for f in second if f[0] == 0]
+    check([f[2] for f in d1] == [s1, s2] and
+          all(len(f[3]) == 1976 for f in d1),
+          "urgency schedules s1 before s2 despite pending insertion order")
+    # Equal urgency, one non-incremental one incremental -> non-incremental first.
+    cli2, srv2 = c.pair(client_iw=1024, auto_cli=0, auto_srv=0)
+    a1, _ = feed_request(c, cli2, srv2, b"/eq1", end_stream=True)
+    a2, _ = feed_request(c, cli2, srv2, b"/eq2", end_stream=True)
+    check(c.conn_submit_response(srv2, a1, rarr, 1, False) == OK and
+          c.conn_submit_response(srv2, a2, rarr, 1, False) == OK,
+          "prio equal headers")
+    check(c.conn_set_stream_priority(srv2, a1, 3, 1) == OK and
+          c.conn_set_stream_priority(srv2, a2, 3, 0) == OK,
+          "prio equal set")
+    check(c.submit_data(srv2, a1, b"A" * 1500, True) == 1500 and
+          c.submit_data(srv2, a2, b"B" * 1500, True) == 1500,
+          "prio equal data")
+    c.poll_all(srv2)
+    rc, _, ec, _, _ = c.feed_events(srv2, wu_frame(a1, 2048) +
+                                    wu_frame(a2, 2048))
+    check(rc == 0 and ec == 0, "prio equal feed wu")
+    eqf = c.parse_frames(c.poll_all(srv2))
+    eqd = [f for f in eqf if f[0] == 0]
+    check([f[2] for f in eqd] == [a2, a1] and
+          all(len(f[3]) == 476 for f in eqd),
+          "incremental flag yields to non-incremental at same urgency")
+    # Equal urgency and incremental: both streams receive an equal frame per flush.
+    cli3, srv3 = c.pair(client_iw=1024, auto_cli=0, auto_srv=0)
+    t1, _ = feed_request(c, cli3, srv3, b"/fair1", end_stream=True)
+    t2, _ = feed_request(c, cli3, srv3, b"/fair2", end_stream=True)
+    check(c.conn_submit_response(srv3, t1, rarr, 1, False) == OK and
+          c.conn_submit_response(srv3, t2, rarr, 1, False) == OK,
+          "prio fair headers")
+    check(c.conn_set_stream_priority(srv3, t1, 4, 1) == OK and
+          c.conn_set_stream_priority(srv3, t2, 4, 1) == OK,
+          "prio fair set")
+    check(c.submit_data(srv3, t1, b"A" * 1500, True) == 1500 and
+          c.submit_data(srv3, t2, b"B" * 1500, True) == 1500,
+          "prio fair data")
+    c.poll_all(srv3)
+    rc, _, ec, _, _ = c.feed_events(srv3, wu_frame(t1, 2048) +
+                                    wu_frame(t2, 2048))
+    check(rc == 0 and ec == 0, "prio fair feed wu")
+    fairf = [f for f in c.parse_frames(c.poll_all(srv3)) if f[0] == 0]
+    got = {t1: 0, t2: 0}
+    for fr in fairf:
+        got[fr[2]] += len(fr[3])
+    check(got == {t1: 476, t2: 476},
+          "equal urgency/incremental streams share the window fairly")
+    c.conn_free(cli); c.conn_free(srv); c.conn_free(cli2); c.conn_free(srv2)
+    c.conn_free(cli3); c.conn_free(srv3)
+
+
+def test_auto_rst_stream(c):
+    cli, srv = c.pair(auto_cli=0, auto_srv=0)
+    # Default auto flags do not include AUTO_RST_STREAM.
+    check(c.conn_get_auto(srv) == 0, "auto flags off")
+    check(c.conn_set_auto(srv, 16) == OK, "auto rst flag")
+    sid, _ = feed_request(c, cli, srv, b"/autorst", end_stream=False)
+    check(c.conn_submit_rst_stream(cli, sid, 8) == OK, "client rst")
+    rc, _, _, _, evs = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0 and any(e["type"] == 4 for e in evs), "server rst event")
+    raw = b"\x00\x00\x00\x01\x04" + struct.pack(">I", sid)
+    rc, _, ec, _, evs = c.feed_events(srv, raw)
+    check(rc == 0 and ec == 0 and
+          any(e["type"] == 11 and e["aux1"] == 5 for e in evs),
+          "stream error event")
+    out = c.parse_frames(c.poll_all(srv))
+    check(any(f[0] == 3 and f[2] == sid and
+              int.from_bytes(f[3], "big") == 5 for f in out),
+          "AUTO_RST_STREAM queues RST_STREAM(error code)")
+    # Disabled policy emits no automatic RST.
+    cli2, srv2 = c.pair(auto_cli=0, auto_srv=0)
+    s2, _ = feed_request(c, cli2, srv2, b"/noautorst", end_stream=False)
+    check(c.conn_submit_rst_stream(cli2, s2, 8) == OK, "client rst 2")
+    c.feed_events(srv2, c.poll_all(cli2))
+    raw2 = b"\x00\x00\x00\x01\x04" + struct.pack(">I", s2)
+    rc, _, _, _, evs = c.feed_events(srv2, raw2)
+    check(rc == 0 and any(e["type"] == 11 for e in evs),
+          "stream error event 2")
+    check(c.poll_all(srv2) == b"", "no automatic RST when disabled")
+    c.conn_free(cli); c.conn_free(srv); c.conn_free(cli2); c.conn_free(srv2)
+
 def main():
     c = FeatureCapi(LIB)
     test_extended_connect(c)
@@ -756,6 +906,8 @@ def main():
     test_stream_events_user_data(c)
     test_views_and_batch(c)
     test_closed_stream_classification(c)
+    test_priority_scheduling(c)
+    test_auto_rst_stream(c)
     print(f"capi_feature_smoke: {base.CASES} checks PASS")
     return 0
 

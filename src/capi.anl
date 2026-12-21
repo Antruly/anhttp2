@@ -68,7 +68,8 @@
           conn_driver_submit_local_settings conn_driver_submit_settings_ack
           conn_driver_auto_settings_ack conn_driver_auto_ping_ack
           conn_driver_auto_wu_stream conn_driver_auto_wu_conn
-          conn_driver_auto_goaway conn_driver_purge_stream
+          conn_driver_auto_goaway conn_driver_auto_rst_stream conn_driver_purge_stream
+          conn_driver_set_stream_priority conn_driver_get_stream_priority
           conn_driver_queue_preface conn_driver_start
           conn_driver_flush conn_driver_submit_shutdown_notice
           conn_driver_active_streams conn_driver_drain_complete
@@ -2217,7 +2218,13 @@
           (do (call conn_driver_purge_stream ih estream))
           (do))
         (if (eq etype (call ev_stream_error))
-          (do (call conn_driver_purge_stream ih estream))
+          (do
+            (call conn_driver_purge_stream ih estream)
+            (if (ne (band autof (const u64 16)) (const u64 0))
+              (do
+                (let ecode (call conn_ev_aux1 ih idx))
+                (call conn_driver_auto_rst_stream ih estream ecode))
+              (do)))
           (do))
         (set idx (add idx (const u64 1)))))
     (if (and (not iserr) (ne (band autof (const u64 4)) (const u64 0)))
@@ -2916,9 +2923,9 @@
     (return vok))
 
   (fn conn_headers_build_buffers
-    (doc "Validate caller anhttp2_header records and append names/values to hb/spans/flags; returns header list size or -1.")
+    (doc "Validate caller anhttp2_header records and append names/values to hb/spans/flags; optional cookie splitting; returns header list size or -1.")
     (params (headers (rawptr u8)) (count u64)
-            (hb i64) (spans i64) (flgs i64))
+            (hb i64) (spans i64) (flgs i64) (split_cookie bool))
     (ret i64)
     (effects alloc)
     (safety unsafe)
@@ -2968,7 +2975,92 @@
         (let bchunk (add (add bnlen bvlen) (const u64 32)))
         (if (gt (add btotal bchunk) (const u64 281474976710656))
           (do (set bok (const bool false))) (do))
-        (if bok
+        (let cs_cookie (const bool false))
+        (if (and split_cookie (and (eq bnlen (const u64 6)) (ne bnaddr (const u64 0))))
+          (do
+            (let cs_np (ptr.from_u64 u8 bnaddr))
+            (if (and (eq (call raw_load_u8_at cs_np (const u64 0)) (const u32 99))
+                     (and (eq (call raw_load_u8_at cs_np (const u64 1)) (const u32 111))
+                       (and (eq (call raw_load_u8_at cs_np (const u64 2)) (const u32 111))
+                         (and (eq (call raw_load_u8_at cs_np (const u64 3)) (const u32 107))
+                           (and (eq (call raw_load_u8_at cs_np (const u64 4)) (const u32 105))
+                             (eq (call raw_load_u8_at cs_np (const u64 5)) (const u32 101)))))))
+              (do (set cs_cookie (const bool true))) (do)))
+          (do))
+        (let cs_has_semi (const bool false))
+        (if (and cs_cookie (gt bvlen (const u64 0)))
+          (do
+            (let cs_vp0 (ptr.from_u64 u8 bvaddr))
+            (let cs_vi (const u64 0))
+            (while (and (not cs_has_semi) (lt cs_vi bvlen))
+              (do
+                (if (eq (call raw_load_u8_at cs_vp0 cs_vi) (const u32 59))
+                  (do (set cs_has_semi (const bool true))) (do))
+                (set cs_vi (add cs_vi (const u64 1))))))
+          (do))
+        (if (and bok (and cs_cookie cs_has_semi))
+          (do
+            ;; RFC 9113 8.2.3 opt-in cookie splitting at ';' boundaries.
+            (let cs_np1 (ptr.from_u64 u8 bnaddr))
+            (let cs_vp (ptr.from_u64 u8 bvaddr))
+            (let cs_start (const u64 0))
+            (let cs_i (const u64 0))
+            (let cs_go (const bool true))
+            (while (and bok cs_go)
+              (do
+                (if (gt cs_i bvlen)
+                  (do (set cs_go (const bool false)))
+                  (do
+                    (let cs_end (eq cs_i bvlen))
+                    (let cs_semi (and (not cs_end)
+                                      (eq (call raw_load_u8_at cs_vp cs_i) (const u32 59))))
+                    (if (or cs_end cs_semi)
+                      (do
+                        (let cs_ss cs_start)
+                        (let cs_trim (const bool true))
+                        (while (and cs_trim (lt cs_ss cs_i))
+                          (do
+                            (let cs_ch (call raw_load_u8_at cs_vp cs_ss))
+                            (if (or (eq cs_ch (const u32 32)) (eq cs_ch (const u32 9)))
+                              (do (set cs_ss (add cs_ss (const u64 1))))
+                              (do (set cs_trim (const bool false))))))
+                        (let cs_slen (sub cs_i cs_ss))
+                        (if (gt cs_slen (const u64 0))
+                          (do
+                            (let cs_chunk (add (add bnlen cs_slen) (const u64 32)))
+                            (if (gt (add btotal cs_chunk) (const u64 281474976710656))
+                              (do (set bok (const bool false)))
+                              (do
+                                (let cs_rs (vec.reserve_u32 spans (add (vec.len_u32 spans) (const u64 4))))
+                                (let cs_rf (vec.reserve_u32 flgs (add (vec.len_u32 flgs) (const u64 1))))
+                                (if (not (and cs_rs cs_rf))
+                                  (do (set bok (const bool false)))
+                                  (do
+                                    (let cs_noff (bytes.len hb))
+                                    (let cs_an (bytes.append_raw hb cs_np1 bnlen))
+                                    (let cs_voff (bytes.len hb))
+                                    (let cs_sp (ptr.from_u64 u8 (add bvaddr cs_ss)))
+                                    (let cs_av (bytes.append_raw hb cs_sp cs_slen))
+                                    (if (not (and cs_an cs_av))
+                                      (do (set bok (const bool false)))
+                                      (do
+                                        (let cs_p1 (vec.append_u32_4_unchecked spans
+                                                      (cast wrap u32 cs_noff) (cast wrap u32 bnlen)
+                                                      (cast wrap u32 cs_voff) (cast wrap u32 cs_slen)))
+                                        (let cs_p5 (vec.append_u32_unchecked flgs (cast wrap u32 bflags)))
+                                        (if (not (and cs_p1 cs_p5))
+                                          (do (set bok (const bool false)))
+                                          (do (set btotal (add btotal cs_chunk))))
+                                        (drop cs_p1) (drop cs_p5)))
+                                    (drop cs_an) (drop cs_av)))
+                                (drop cs_rs) (drop cs_rf)))
+                            (drop cs_chunk))
+                          (do))
+                        (set cs_start (add cs_i (const u64 1))))
+                      (do))
+                    (set cs_i (add cs_i (const u64 1))))))))
+          (do))
+        (if (and bok (not cs_has_semi))
           (do
             (let bnoff (bytes.len hb))
             (if (gt bnlen (const u64 0))
@@ -3049,7 +3141,8 @@
     (drop trb)
     (vec.clear_u32 hsp)
     (vec.clear_u32 hfl)
-    (let hls (call conn_headers_build_buffers headers count hbb hsp hfl))
+    (let split_opt (ne (band (call conn_get_options ih) (const u64 2)) (const u64 0)))
+    (let hls (call conn_headers_build_buffers headers count hbb hsp hfl split_opt))
     (if (lt hls (const i64 0))
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
     (if padded
@@ -3125,7 +3218,7 @@
     (let ih (call cw_get_inner conn))
     (if (le ih (const i64 0))
       (do (return (call rc_invalid_argument))) (do))
-    (if (gt flags (const u64 15))
+    (if (gt flags (const u64 31))
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
     (call conn_driver_set_auto_flags ih flags)
     (return (call rc_ok)))
@@ -3458,6 +3551,40 @@
                  dependency weight))
     (return (call conn_driver_rc conn prc)))
 
+  (fn anhttp2_conn_set_stream_priority
+    (doc "Set RFC 9218 scheduling priority for outbound DATA on an active stream: urgency 0..7 (lower is served first) and incremental flag 0/1.")
+    (params (conn i64) (stream_id u64) (urgency u64) (incremental u64))
+    (ret i64)
+    (effects alloc)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (let prc (call conn_driver_set_stream_priority ih stream_id urgency incremental))
+    (if (lt prc (const i64 0))
+      (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
+    (return (call rc_ok)))
+
+  (fn anhttp2_conn_get_stream_priority
+    (doc "Read urgency (0..7) and incremental flag for an active stream; returns 0 on success, -1 for invalid handle/stream.")
+    (params (conn i64) (stream_id u64)
+            (urgency_out (rawptr-mut u32)) (incremental_out (rawptr-mut u32)))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (export c)
+    (let ih (call cw_get_inner conn))
+    (if (le ih (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (let pk (call conn_driver_get_stream_priority ih stream_id))
+    (if (lt pk (const i64 0))
+      (do (return (call rc_invalid_argument))) (do))
+    (if (not (ptr.is_null urgency_out))
+      (do (ptr.store urgency_out (cast wrap u32 (shr (cast wrap u64 pk) (const u64 1))))) (do))
+    (if (not (ptr.is_null incremental_out))
+      (do (ptr.store incremental_out (cast wrap u32 (band (cast wrap u64 pk) (const u64 1))))) (do))
+    (return (call rc_ok)))
+
   (fn anhttp2_conn_submit_window_update
     (doc "Queue WINDOW_UPDATE for stream (0 = connection) and account for the receive-window increment.")
     (params (conn i64) (stream_id u64) (increment u64))
@@ -3575,7 +3702,8 @@
     (drop trb)
     (vec.clear_u32 hsp)
     (vec.clear_u32 hfl)
-    (let hls (call conn_headers_build_buffers headers count hbb hsp hfl))
+    (let split_opt (ne (band (call conn_get_options ih) (const u64 2)) (const u64 0)))
+    (let hls (call conn_headers_build_buffers headers count hbb hsp hfl split_opt))
     (if (lt hls (const i64 0))
       (do (return (call conn_driver_rc conn (call rc_invalid_argument)))) (do))
     (let tchk (call conn_driver_check_headers_target ih parent_stream_id

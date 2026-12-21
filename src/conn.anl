@@ -806,6 +806,47 @@
       (do (return (const u64 0))) (do))
     (return (call st_get64 h slot (const u64 10))))
 
+  (fn conn_stream_priority_pack
+    (doc "Read a stream's RFC 9218 scheduling state as (urgency << 1) | incremental; default 3,0.")
+    (params (h i64) (id u64))
+    (ret u64)
+    (effects alloc)
+    (let slot (call st_find h id))
+    (if (eq slot (const u64 18446744073709551615))
+      (do (return (const u64 6))) (do))
+    (let f4 (call st_get h slot (const u64 4)))
+    (let urg (band (shr (cast wrap u64 f4) (const u64 8)) (const u64 7)))
+    (let inc (band (shr (cast wrap u64 f4) (const u64 11)) (const u64 1)))
+    (return (bor (shl urg (const u64 1)) inc)))
+
+  (fn conn_driver_set_stream_priority
+    (doc "Set RFC 9218 urgency (0..7) and incremental flag for an active stream's outbound scheduling.")
+    (params (h i64) (id u64) (urg u64) (inc u64))
+    (ret i64)
+    (effects alloc)
+    (if (or (gt urg (const u64 7)) (gt inc (const u64 1)))
+      (do (return (const i64 -1))) (do))
+    (let slot (call st_find h id))
+    (if (eq slot (const u64 18446744073709551615))
+      (do (return (const i64 -1))) (do))
+    (let old (call st_get h slot (const u64 4)))
+    (let base (band (cast wrap u64 old) (const u64 4294963455)))
+    (let nw (bor base (bor (shl urg (const u64 8)) (shl inc (const u64 11)))))
+    (call st_set h slot (const u64 4) (cast wrap u32 nw))
+    (return (const i64 0)))
+
+  (fn conn_driver_get_stream_priority
+    (params (h i64) (id u64))
+    (ret i64)
+    (effects alloc)
+    (let slot (call st_find h id))
+    (if (eq slot (const u64 18446744073709551615))
+      (do (return (const i64 -1))) (do))
+    (let f4 (call st_get h slot (const u64 4)))
+    (let urg (band (shr (cast wrap u64 f4) (const u64 8)) (const u64 7)))
+    (let inc (band (shr (cast wrap u64 f4) (const u64 11)) (const u64 1)))
+    (return (cast wrap i64 (bor (shl urg (const u64 1)) inc))))
+
   (fn st_add
     (params (h i64) (id u64) (state u64) (recv_win u64) (send_win i64))
     (ret u64)
@@ -820,7 +861,7 @@
     (call cvec_ensure sv (add oldlen (const u64 12)))
     (let a0 (vec.append_u32_4_unchecked sv (cast wrap u32 id) (cast wrap u32 state)
               (cast wrap u32 recv_win) (call i64_to_u32 send_win)))
-    (let a1 (vec.append_u32_4_unchecked sv (const u32 0) (const u32 0) (const u32 0) (const u32 0)))
+    (let a1 (vec.append_u32_4_unchecked sv (const u32 768) (const u32 0) (const u32 0) (const u32 0)))
     (let a2 (vec.append_u32_4_unchecked sv (const u32 0) (const u32 0) (const u32 0) (const u32 0)))
     (drop a0) (drop a1) (drop a2)
     (let role (cast wrap u64 (call cget h (const u64 0))))
@@ -1489,7 +1530,7 @@
               (do
                 (if (ge cl1 (const i64 0))
                   (do
-                    (call st_set h slot (const u64 4) (const u32 1))
+                    (call st_set h slot (const u64 4) (bor (band (call st_get h slot (const u64 4)) (const u32 4294967294)) (const u32 1)))
                     (call st_set64 h slot (const u64 5) (cast wrap u64 cl1)))
                   (do)))
               (do)))
@@ -1529,7 +1570,7 @@
             (let slot2 (call st_find h target))
             (if (ne slot2 (const u64 18446744073709551615))
               (do
-                (if (eq (call st_get h slot2 (const u64 4)) (const u32 1))
+                (if (ne (band (call st_get h slot2 (const u64 4)) (const u32 1)) (const u32 0))
                   (do
                     (let cl2 (call st_get64 h slot2 (const u64 5)))
                     (let recv2 (call st_get64 h slot2 (const u64 7)))
@@ -1778,7 +1819,7 @@
       (do))
     (call cset h (const u64 7) (cast wrap u32 (sub conn_win flen)))
     (call st_set h slot (const u64 2) (cast wrap u32 (sub st_win flen)))
-    (if (eq (call st_get h slot (const u64 4)) (const u32 1))
+    (if (ne (band (call st_get h slot (const u64 4)) (const u32 1)) (const u32 0))
       (do
         (let cl_a (call st_get64 h slot (const u64 5)))
         (let recv_a (add (call st_get64 h slot (const u64 7)) dlen))
@@ -1805,7 +1846,7 @@
     (if (ne (band flags (call flag_end_stream)) (const u64 0))
       (do
         (let clbad (const bool false))
-        (if (eq (call st_get h slot (const u64 4)) (const u32 1))
+        (if (ne (band (call st_get h slot (const u64 4)) (const u32 1)) (const u32 0))
           (do
             (let cl_b (call st_get64 h slot (const u64 5)))
             (let recv_b (call st_get64 h slot (const u64 7)))
@@ -2592,6 +2633,9 @@
     (call vec_set64 pv (add old (const u64 4)) (cast wrap u64 hb))
     (call vec_set64 pv (add old (const u64 6)) len)
     (call vec_set64 pv (add old (const u64 8)) off)
+    (let ls_init (call vec_get64 h (const u64 118)))
+    (let wls (vec.set_u32_unchecked pv (add old (const u64 11)) (cast wrap u32 ls_init)))
+    (drop wls)
     (return (const bool true)))
 
   (fn drv_pend_append_extra
@@ -2975,8 +3019,37 @@
     (call drv_pend_deactivate pv base)
     (return (const unit)))
 
+  (fn drv_pend_blocked
+    (params (pv i64) (upto u64) (sid u64))
+    (ret bool)
+    (effects alloc)
+    (if (eq sid (const u64 0)) (do (return (const bool false))) (do))
+    (let jb (const u64 0))
+    (let blk (const bool false))
+    (while (and (not blk) (lt jb upto))
+      (do
+        (let jbase (mul jb (const u64 12)))
+        (let jfl (vec.get_u32_unchecked pv (add jbase (const u64 2))))
+        (if (ne (band jfl (const u32 2)) (const u32 0))
+          (do
+            (let jsid (cast wrap u64 (vec.get_u32_unchecked pv jbase)))
+            (if (eq jsid sid) (do (set blk (const bool true))) (do)))
+          (do))
+        (set jb (add jb (const u64 1)))))
+    (return blk))
+
+  (fn drv_prio_better
+    (params (urg u64) (inc u64) (ls u64) (idx u64)
+            (burg u64) (binc u64) (bls u64) (bidx u64))
+    (ret bool)
+    (effects)
+    (if (ne urg burg) (do (return (lt urg burg))) (do))
+    (if (ne inc binc) (do (return (lt inc binc))) (do))
+    (if (ne ls bls) (do (return (lt ls bls))) (do))
+    (return (lt idx bidx)))
+
   (fn conn_driver_flush
-    (doc "Serialize all ready pending HEADERS/DATA/control entries into the output queue.")
+    (doc "Serialize ready pending entries; blocked DATA is scheduled by RFC 9218 urgency, incremental, and round-robin tie-break.")
     (params (h i64))
     (ret unit)
     (effects alloc)
@@ -2985,51 +3058,82 @@
     (let n_f (call div_stride (vec.len_u32 pv_f) (const u64 12)))
     (if (eq n_f (const u64 0)) (do (return (const unit))) (do))
     (let pmax_f (cast wrap u64 (call cget h (const u64 3))))
-    (let i_f (const u64 0))
-    (while (lt i_f n_f)
+    ;; Non-DATA pending entries (blocked HEADERS/PUSH_PROMISE) keep insertion order.
+    (let i1 (const u64 0))
+    (while (lt i1 n_f)
       (do
-        (let base_f (mul i_f (const u64 12)))
-        (let fl_f (vec.get_u32_unchecked pv_f (add base_f (const u64 2))))
-        (if (ne (band fl_f (const u32 2)) (const u32 0))
+        (let base1 (mul i1 (const u64 12)))
+        (let fl1 (vec.get_u32_unchecked pv_f (add base1 (const u64 2))))
+        (if (ne (band fl1 (const u32 2)) (const u32 0))
           (do
-            (let st_f (cast wrap u64 (vec.get_u32_unchecked pv_f base_f)))
-            (let kd_f (cast wrap u64 (vec.get_u32_unchecked pv_f (add base_f (const u64 1)))))
-            (let blocked_f (const bool false))
-            (if (ne st_f (const u64 0))
+            (let st1 (cast wrap u64 (vec.get_u32_unchecked pv_f base1)))
+            (let kd1 (cast wrap u64 (vec.get_u32_unchecked pv_f (add base1 (const u64 1)))))
+            (if (ne kd1 (const u64 0))
               (do
-                (let j_f (const u64 0))
-                (while (and (not blocked_f) (lt j_f i_f))
+                (if (not (call drv_pend_blocked pv_f i1 st1))
                   (do
-                    (let jb_f (mul j_f (const u64 12)))
-                    (let jf_f (vec.get_u32_unchecked pv_f (add jb_f (const u64 2))))
-                    (if (ne (band jf_f (const u32 2)) (const u32 0))
+                    (if (eq kd1 (const u64 2))
+                      (do (call drv_flush_control h pv_f base1))
                       (do
-                        (let js_f (cast wrap u64 (vec.get_u32_unchecked pv_f jb_f)))
-                        (if (eq js_f st_f)
-                          (do (set blocked_f (const bool true)))
-                          (do)))
-                      (do))
-                    (set j_f (add j_f (const u64 1))))))
-              (do))
-            (if (not blocked_f)
-              (do
-                (if (eq kd_f (const u64 2))
-                  (do (call drv_flush_control h pv_f base_f))
-                  (do
-                    (if (eq kd_f (const u64 1))
-                      (do (call drv_flush_headers h pv_f base_f st_f
-                            (cast wrap u64 fl_f) pmax_f))
-                      (do
-                        (if (eq kd_f (const u64 3))
+                        (if (eq kd1 (const u64 1))
+                          (do (call drv_flush_headers h pv_f base1 st1
+                                (cast wrap u64 fl1) pmax_f))
                           (do
-                            (let prom_f (cast wrap u64 (vec.get_u32_unchecked pv_f (add base_f (const u64 10)))))
-                            (call drv_flush_push h pv_f base_f st_f prom_f
-                              (cast wrap u64 fl_f) pmax_f))
-                          (do (call drv_flush_data h pv_f base_f st_f
-                                (cast wrap u64 fl_f) pmax_f))))))))
+                            (if (eq kd1 (const u64 3))
+                              (do
+                                (let prom1 (cast wrap u64 (vec.get_u32_unchecked pv_f (add base1 (const u64 10)))))
+                                (call drv_flush_push h pv_f base1 st1 prom1
+                                  (cast wrap u64 fl1) pmax_f))
+                              (do)))))))
+                  (do)))
               (do)))
           (do))
-        (set i_f (add i_f (const u64 1)))))
+        (set i1 (add i1 (const u64 1)))))
+    ;; DATA: select one best eligible entry per flush (O(n) scan).  Lower
+    ;; urgency wins; equal urgency prefers non-incremental then round-robin.
+    (let best2 (const u64 18446744073709551615))
+    (let burg2 (const u64 9))
+    (let binc2 (const u64 2))
+    (let bls2 (const u64 18446744073709551615))
+    (let bi2 (const u64 0))
+    (while (lt bi2 n_f)
+      (do
+        (let base2 (mul bi2 (const u64 12)))
+        (let fl2 (vec.get_u32_unchecked pv_f (add base2 (const u64 2))))
+        (let kd2 (cast wrap u64 (vec.get_u32_unchecked pv_f (add base2 (const u64 1)))))
+        (let elig2 (and (ne (band fl2 (const u32 2)) (const u32 0))
+                        (eq kd2 (const u64 0))))
+        (if elig2
+          (do
+            (let st2 (cast wrap u64 (vec.get_u32_unchecked pv_f base2)))
+            (if (not (call drv_pend_blocked pv_f bi2 st2))
+              (do
+                (let pk2 (call conn_stream_priority_pack h st2))
+                (let urg2 (shr pk2 (const u64 1)))
+                (let inc2 (band pk2 (const u64 1)))
+                (let ls2 (cast wrap u64 (vec.get_u32_unchecked pv_f (add base2 (const u64 11)))))
+                (if (call drv_prio_better urg2 inc2 ls2 bi2
+                          burg2 binc2 bls2 best2)
+                  (do
+                    (set best2 bi2)
+                    (set burg2 urg2)
+                    (set binc2 inc2)
+                    (set bls2 ls2))
+                  (do)))
+              (do)))
+          (do))
+        (set bi2 (add bi2 (const u64 1)))))
+    (if (ne best2 (const u64 18446744073709551615))
+      (do
+        (let base3 (mul best2 (const u64 12)))
+        (let fl3 (vec.get_u32_unchecked pv_f (add base3 (const u64 2))))
+        (let st3 (cast wrap u64 (vec.get_u32_unchecked pv_f base3)))
+        (call drv_flush_data h pv_f base3 st3 (cast wrap u64 fl3) pmax_f)
+        (let ctr3 (add (call vec_get64 h (const u64 118)) (const u64 1)))
+        (call vec_set64 h (const u64 118) ctr3)
+        (let w3b (vec.set_u32_unchecked pv_f (add base3 (const u64 11)) (cast wrap u32 ctr3)))
+        (drop w3b))
+      (do))
     (call drv_pend_compact h)
     (return (const unit)))
 
@@ -4186,6 +4290,21 @@
         (if (eq rc_ag (const u64 0))
           (do (call conn_driver_set_goaway_sent h))
           (do)))
+      (do))
+    (return (const unit)))
+
+  (fn conn_driver_auto_rst_stream
+    (doc "Queue RST_STREAM for a stream error observed during feed (AUTO_RST_STREAM policy).")
+    (params (h i64) (sid u64) (code u64))
+    (ret unit)
+    (effects alloc)
+    (if (or (eq sid (const u64 0)) (gt sid (call max_window_size)))
+      (do (return (const unit))) (do))
+    (let oq_ar (call drv_ensure_outq h))
+    (if (gt oq_ar (const i64 0))
+      (do
+        (let rc_ar (call frame_write_rst oq_ar sid code))
+        (drop rc_ar))
       (do))
     (return (const unit)))
 
