@@ -140,6 +140,43 @@
         (set i (add i (const u64 6)))))
     (return (const u64 0)))
 
+  (fn validate_settings_payload_fast
+    (inline)
+    (doc "Validate a SETTINGS payload already bounds-checked by the frame parser.")
+    (params (buf string) (off u64) (length u64) (role u64))
+    (ret u64)
+    (effects alloc)
+    (let i (const u64 0))
+    (while (lt i length)
+      (do
+        (let p (add off i))
+        (let w0 (call bswap32 (cast wrap u32 (str.load_u32_le_unchecked buf p))))
+        (let id (shr (cast wrap u64 w0) (const u64 16)))
+        (let val (cast wrap u64 (call bswap32 (cast wrap u32 (str.load_u32_le_unchecked buf (add p (const u64 2)))))))
+        (let code (const u64 0))
+        (if (eq id (call set_enable_push))
+          (do
+            (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do))
+            (if (eq role (const u64 0)) (do
+              (if (ne val (const u64 0)) (do (set code (call err_protocol))) (do))) (do)))
+          (do))
+        (if (eq id (call set_initial_window_size))
+          (do (if (gt val (call max_window_size)) (do (set code (call err_flow_control))) (do)))
+          (do))
+        (if (eq id (call set_max_frame_size))
+          (do (if (or (lt val (call max_frame_size_min)) (gt val (call max_frame_size_max)))
+                (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (eq id (call set_enable_connect_protocol))
+          (do (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (eq id (call set_no_rfc7540_priorities))
+          (do (if (gt val (const u64 1)) (do (set code (call err_protocol))) (do)))
+          (do))
+        (if (ne code (const u64 0)) (do (return code)) (do))
+        (set i (add i (const u64 6)))))
+    (return (const u64 0)))
+
   (fn frame_validate_settings
     (doc "Validate SETTINGS payload values for a receiver role (0 client, 1 server).")
     (params (buf string) (off u64) (length u64) (role u64))
@@ -277,7 +314,7 @@
       (do (return (call fv_conn (call err_frame_size)))) (do))
     (if (not is_ack)
       (do
-        (let bad_st (call validate_settings_payload buf poff plen role))
+        (let bad_st (call validate_settings_payload_fast buf poff plen role))
         (if (ne bad_st (const u64 0))
           (do (return (call fv_conn bad_st))) (do)))
       (do))
