@@ -309,6 +309,7 @@
       (do (return (const bool false)))
       (do))
     (let outp (unsafe (ptr.from_u64 u8 baddr)))
+    (let outp16 (unsafe (ptr.from_u64 u16 baddr)))
     (let acc (const u64 0))
     (let nbits (const u64 0))
     (let pos off)
@@ -320,11 +321,14 @@
     (let bits0 (const u64 0))
     (let sy0 (const u64 0))
     (let sy1 (const u64 0))
-    (while (and ok (or (lt pos end) (gt nbits (const u64 0))))
+    (while ok
       (do
-        (if (and (ge pos end) (lt nbits (const u64 14)))
+        (if (ge pos end)
           (do
-            (let tdone (const bool false))
+            (if (eq nbits (const u64 0))
+              (do (break))
+              (do
+                (let tdone (const bool false))
             (while (and ok (not tdone))
               (do
                 (if (eq nbits (const u64 0))
@@ -348,7 +352,7 @@
                           (do (set ok (const bool false)))
                           (do))
                         (set tdone (const bool true))))))))
-            (break))
+                (break))))
           (do
             ;; At the top of the outer loop nbits < 14. Load six bytes
             ;; (48 bits) as a big-endian word and place them directly below
@@ -393,34 +397,30 @@
                   (do (break))
                   (do
                     (set ent0 (cast wrap u64 (str.load_u32_le_unchecked fast (shl idx0 (const u64 2)))))
-                    (set sy0 (band ent0 (const u64 255)))
                     (set acc (shl acc bits0))
                     (set nbits (sub nbits bits0))
-                    (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy0)))
-                    (set oidx (add oidx (const u64 1)))
                     (if (ne (band ent0 (const u64 65536)) (const u64 0))
                       (do
-                        (set sy1 (band (shr ent0 (const u64 8)) (const u64 255)))
-                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy1)))
-                        (set oidx (add oidx (const u64 1))))
-                      (do))))
+                        (unsafe (ptr.store (ptr.offset outp16 (cast wrap i64 oidx)) (cast wrap u16 ent0)))
+                        (set oidx (add oidx (const u64 2))))
+                      (do
+                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 ent0)))
+                        (set oidx (add oidx (const u64 1)))))))
                 (set idx0 (shr acc (const u64 50)))
                 (set bits0 (cast wrap u64 (str.byte_at_unchecked fastb idx0)))
                 (if (eq bits0 (const u64 0))
                   (do (break))
                   (do
                     (set ent0 (cast wrap u64 (str.load_u32_le_unchecked fast (shl idx0 (const u64 2)))))
-                    (set sy0 (band ent0 (const u64 255)))
                     (set acc (shl acc bits0))
                     (set nbits (sub nbits bits0))
-                    (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy0)))
-                    (set oidx (add oidx (const u64 1)))
                     (if (ne (band ent0 (const u64 65536)) (const u64 0))
                       (do
-                        (set sy1 (band (shr ent0 (const u64 8)) (const u64 255)))
-                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy1)))
-                        (set oidx (add oidx (const u64 1))))
-                      (do))))))
+                        (unsafe (ptr.store (ptr.offset outp16 (cast wrap i64 oidx)) (cast wrap u16 ent0)))
+                        (set oidx (add oidx (const u64 2))))
+                      (do
+                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 ent0)))
+                        (set oidx (add oidx (const u64 1)))))))))
             (while (and ok (ge nbits (const u64 14)))
               (do
                 (set idx0 (shr acc (const u64 50)))
@@ -428,17 +428,15 @@
                 (if (ne bits0 (const u64 0))
                   (do
                     (set ent0 (cast wrap u64 (str.load_u32_le_unchecked fast (shl idx0 (const u64 2)))))
-                    (set sy0 (band ent0 (const u64 255)))
                     (set acc (shl acc bits0))
                     (set nbits (sub nbits bits0))
-                    (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy0)))
-                    (set oidx (add oidx (const u64 1)))
                     (if (ne (band ent0 (const u64 65536)) (const u64 0))
                       (do
-                        (set sy1 (band (shr ent0 (const u64 8)) (const u64 255)))
-                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 sy1)))
-                        (set oidx (add oidx (const u64 1))))
-                      (do)))
+                        (unsafe (ptr.store (ptr.offset outp16 (cast wrap i64 oidx)) (cast wrap u16 ent0)))
+                        (set oidx (add oidx (const u64 2))))
+                      (do
+                        (unsafe (ptr.store (ptr.offset outp (cast wrap i64 oidx)) (cast wrap u8 ent0)))
+                        (set oidx (add oidx (const u64 1))))))
                   (do
                     (let sr (call huff_slow_step s pos end acc nbits))
                     (set acc (get sr acc))
