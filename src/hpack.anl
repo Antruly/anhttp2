@@ -143,6 +143,170 @@
     (drop r1) (drop r2)
     (return (const unit)))
 
+  ;; Encoder output-cache metadata lives in the encoder meta vec (words 84..99):
+  ;;   84/85 cached input body bytes handle, 86/87 cached effective flags vec,
+  ;;   88/89 cached output block bytes handle, 90 valid, 91 header count,
+  ;;   92 body length, 93 output length, 94 generation at save, 95 reserved,
+  ;;   96 encoder dynamic-table generation, 97 encoder marker,
+  ;;   98/99 cached span words vec.
+  (fn enc_is_encoder
+    (inline)
+    (params (h i64))
+    (ret bool)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const bool false))) (do))
+    (return (ne (vec.get_u32_unchecked mv (const u64 97)) (const u32 0))))
+
+  (fn enc_gen
+    (inline)
+    (params (h i64))
+    (ret u32)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const u32 0))) (do))
+    (return (vec.get_u32_unchecked mv (const u64 96))))
+
+  (fn enc_bump_gen
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const unit))) (do))
+    (if (eq (vec.get_u32_unchecked mv (const u64 97)) (const u32 0))
+      (do (return (const unit))) (do))
+    (let g (add (vec.get_u32_unchecked mv (const u64 96)) (const u32 1)))
+    (let ng (if (eq g (const u32 0)) (const u32 1) g))
+    (let r (vec.set_u32_unchecked mv (const u64 96) ng))
+    (drop r)
+    (return (const unit)))
+
+  (fn enc_cache_lookup
+    (params (h i64) (body string) (spans i64) (flags i64) (hn u64))
+    (ret i64)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const i64 -1))) (do))
+    (if (eq (vec.get_u32_unchecked mv (const u64 90)) (const u32 0))
+      (do (return (const i64 -1))) (do))
+    (if (ne (vec.get_u32_unchecked mv (const u64 94)) (call enc_gen h))
+      (do (return (const i64 -1))) (do))
+    (if (ne (cast wrap u64 (vec.get_u32_unchecked mv (const u64 91))) hn)
+      (do (return (const i64 -1))) (do))
+    (let blen (str.len body))
+    (if (ne (cast wrap u64 (vec.get_u32_unchecked mv (const u64 92))) blen)
+      (do (return (const i64 -1))) (do))
+    (let ks (call hp_mv_get_handle mv (const u64 98)))
+    (if (le ks (const i64 0)) (do (return (const i64 -1))) (do))
+    (let kb (call hp_mv_get_handle mv (const u64 84)))
+    (if (le kb (const i64 0)) (do (return (const i64 -1))) (do))
+    (let kf (call hp_mv_get_handle mv (const u64 86)))
+    (if (le kf (const i64 0)) (do (return (const i64 -1))) (do))
+    (let obc (call hp_mv_get_handle mv (const u64 88)))
+    (if (le obc (const i64 0)) (do (return (const i64 -1))) (do))
+    ;; Span layout and flags must match exactly (same concatenated body bytes
+    ;; can describe different header boundaries).
+    (let sn (shl hn (const u64 2)))
+    (if (ne (vec.len_u32 spans) sn) (do (return (const i64 -1))) (do))
+    (if (ne (vec.len_u32 ks) sn) (do (return (const i64 -1))) (do))
+    (let si (const u64 0))
+    (while (lt si sn)
+      (do
+        (if (ne (vec.get_u32_unchecked spans si) (vec.get_u32_unchecked ks si))
+          (do (return (const i64 -1))) (do))
+        (set si (add si (const u64 1)))))
+    (let flen (if (gt flags (const i64 0)) (vec.len_u32 flags) (const u64 0)))
+    (if (ne (vec.len_u32 kf) hn) (do (return (const i64 -1))) (do))
+    (let fi (const u64 0))
+    (while (lt fi hn)
+      (do
+        (let fv (if (lt fi flen) (vec.get_u32 flags fi (const u32 0)) (const u32 0)))
+        (if (ne fv (vec.get_u32_unchecked kf fi))
+          (do (return (const i64 -1))) (do))
+        (set fi (add fi (const u64 1)))))
+    (let cached (bytes.slice_to_string_unchecked kb (const u64 0) blen))
+    (if (not (str.eq cached body))
+      (do (return (const i64 -1))) (do))
+    (return (cast wrap i64 (vec.get_u32_unchecked mv (const u64 93)))))
+
+  (fn enc_cache_save
+    (params (h i64) (body string) (spans i64) (flags i64)
+            (hn u64) (outlen u64) (gen0 u32))
+    (ret unit)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const unit))) (do))
+    (if (gt outlen (const u64 4294967295))
+      (do (return (const unit))) (do))
+    (let blen (str.len body))
+    (if (gt blen (const u64 4294967295))
+      (do (return (const unit))) (do))
+    (let kb (call hp_mv_get_handle mv (const u64 84)))
+    (if (le kb (const i64 0))
+      (do
+        (set kb (bytes.new (const u64 128)))
+        (if (le kb (const i64 0)) (do (return (const unit))) (do))
+        (call hp_mv_set_handle mv (const u64 84) kb))
+      (do))
+    (let kf (call hp_mv_get_handle mv (const u64 86)))
+    (if (le kf (const i64 0))
+      (do
+        (set kf (vec.new_u32 (const u64 64)))
+        (if (le kf (const i64 0)) (do (return (const unit))) (do))
+        (call hp_mv_set_handle mv (const u64 86) kf))
+      (do))
+    (let obc (call hp_mv_get_handle mv (const u64 88)))
+    (if (le obc (const i64 0))
+      (do
+        (set obc (bytes.new (const u64 128)))
+        (if (le obc (const i64 0)) (do (return (const unit))) (do))
+        (call hp_mv_set_handle mv (const u64 88) obc))
+      (do))
+    (let ks (call hp_mv_get_handle mv (const u64 98)))
+    (if (le ks (const i64 0))
+      (do
+        (set ks (vec.new_u32 (const u64 64)))
+        (if (le ks (const i64 0)) (do (return (const unit))) (do))
+        (call hp_mv_set_handle mv (const u64 98) ks))
+      (do))
+    (let tr1 (bytes.truncate kb (const u64 0))) (drop tr1)
+    (if (gt blen (const u64 0))
+      (do
+        (let rk (bytes.reserve kb blen)) (drop rk)
+        (let ak (bytes.append_str kb body)) (drop ak))
+      (do))
+    (let tr2 (bytes.truncate obc (const u64 0))) (drop tr2)
+    (if (gt outlen (const u64 0))
+      (do
+        (let ro (bytes.reserve obc outlen)) (drop ro)
+        (let obv (bytes.slice_to_string_unchecked (call hp_out_h h) (const u64 0) outlen))
+        (let ao (bytes.append_str obc obv)) (drop ao) (drop obv))
+      (do))
+    (vec.clear_u32 kf)
+    (let rkf (vec.reserve_u32 kf hn)) (drop rkf)
+    (let flen (if (gt flags (const i64 0)) (vec.len_u32 flags) (const u64 0)))
+    (let fi (const u64 0))
+    (while (lt fi hn)
+      (do
+        (let fv (if (lt fi flen) (vec.get_u32 flags fi (const u32 0)) (const u32 0)))
+        (let pf (vec.push_u32 kf fv)) (drop pf)
+        (set fi (add fi (const u64 1)))))
+    (vec.clear_u32 ks)
+    (let sn (shl hn (const u64 2)))
+    (let rks (vec.reserve_u32 ks sn)) (drop rks)
+    (let si (const u64 0))
+    (while (lt si sn)
+      (do
+        (let pw (vec.get_u32 spans si (const u32 0)))
+        (let pp (vec.push_u32 ks pw)) (drop pp)
+        (set si (add si (const u64 1)))))
+    (let w1 (vec.set_u32_unchecked mv (const u64 91) (cast wrap u32 hn))) (drop w1)
+    (let w2 (vec.set_u32_unchecked mv (const u64 92) (cast wrap u32 blen))) (drop w2)
+    (let w3 (vec.set_u32_unchecked mv (const u64 93) (cast wrap u32 outlen))) (drop w3)
+    (let w4 (vec.set_u32_unchecked mv (const u64 94) gen0)) (drop w4)
+    (let w5 (vec.set_u32_unchecked mv (const u64 90) (const u32 1))) (drop w5)
+    (return (const unit)))
+
   (fn hp_vec_ensure
     (doc "Ensure a u32 vec has capacity for need elements, growing geometrically.")
     (params (v i64) (need u64))
@@ -177,6 +341,15 @@
         (drop r))
       (do))
     (return (const unit)))
+
+  (fn hpack_dec_gen
+    (doc "Dynamic-table generation counter for the decoder (used by connection block memoization).")
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (let mv (call hp_meta_h h))
+    (if (le mv (const i64 0)) (do (return (const u64 0))) (do))
+    (return (cast wrap u64 (vec.get_u32_unchecked mv (const u64 74)))))
 
   (fn hp_static_cls
     (params (h i64) (idx u64))
@@ -513,6 +686,7 @@
         (let fl (vec.fill_u32 hv (const u64 0) (const u32 0) (const u64 256)))
         (drop fl))
       (do))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn dyn_compact
@@ -603,6 +777,7 @@
         (vec.clear_u32 ov)
         (call hset h (const u64 18) (const u64 0)))
       (do))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn dyn_evict_to_fit
@@ -676,6 +851,7 @@
     (drop po)
     (call hset h (const u64 2) (add cnt (const u64 1)))
     (call hset h (const u64 3) (add (call dyn_bytes h) sz))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn dyn_lookup_exact
@@ -870,6 +1046,7 @@
     (drop po)
     (call hset h (const u64 2) (add cnt (const u64 1)))
     (call hset h (const u64 3) (add used1 sz))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn hp_alloc_state
@@ -901,7 +1078,15 @@
         (drop r1) (drop l1) (drop fl)
         (call hset_handle h (const u64 13) hv)
         (let scr (bytes.new (const u64 256)))
-        (call hset_handle h (const u64 20) scr))
+        (call hset_handle h (const u64 20) scr)
+        (let mv (vec.new_u32 (const u64 112)))
+        (let mr (vec.reserve_u32 mv (const u64 112)))
+        (let ml (vec.set_len_u32 mv (const u64 112)))
+        (let mf (vec.fill_u32 mv (const u64 0) (const u32 0) (const u64 112)))
+        (drop mr) (drop ml) (drop mf)
+        (call hset_handle h (const u64 22) mv)
+        (let m1 (vec.set_u32_unchecked mv (const u64 97) (const u32 1)))
+        (drop m1))
       (do))
     (return h))
 
@@ -934,6 +1119,18 @@
         (if (gt br (const i64 0)) (do (vec.free_u32 br)) (do))
         (let bb (call hp_mv_get_handle mv (const u64 72)))
         (if (gt bb (const i64 0)) (do (bytes.free bb)) (do))
+        (if (and (gt (vec.len_u32 mv) (const u64 97))
+                 (eq (vec.get_u32_unchecked mv (const u64 97)) (const u32 1)))
+          (do
+            (let ekb (call hp_mv_get_handle mv (const u64 84)))
+            (if (gt ekb (const i64 0)) (do (bytes.free ekb)) (do))
+            (let ekf (call hp_mv_get_handle mv (const u64 86)))
+            (if (gt ekf (const i64 0)) (do (vec.free_u32 ekf)) (do))
+            (let eko (call hp_mv_get_handle mv (const u64 88)))
+            (if (gt eko (const i64 0)) (do (bytes.free eko)) (do))
+            (let eks (call hp_mv_get_handle mv (const u64 98)))
+            (if (gt eks (const i64 0)) (do (vec.free_u32 eks)) (do)))
+          (do))
         (vec.free_u32 mv))
       (do))
     (vec.free_u32 h)
@@ -2028,6 +2225,7 @@
     (call hset h (const u64 5) newmin)
     (call hset h (const u64 6) mt)
     (call dyn_evict_to_fit h (const u64 0))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn hpack_enc_set_table_size_now
@@ -2042,6 +2240,7 @@
     (call hset h (const u64 5) (const u64 0))
     (call hset h (const u64 6) (const u64 0))
     (call dyn_evict_to_fit h (const u64 0))
+    (call enc_bump_gen h)
     (return (const unit)))
 
   (fn hpack_enc_set_huffman
@@ -2052,7 +2251,15 @@
     (let cur (call hget h (const u64 7)))
     (let nxt (if enabled (band cur (const u64 4294967294)) (bor cur (const u64 1))))
     (call hset h (const u64 7) nxt)
+    (call enc_bump_gen h)
     (return (const unit)))
+
+  (fn hpack_enc_gen
+    (doc "Current encoder dynamic-table generation (for external output caches).")
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (call enc_gen h))))
 
   (fn hp_enc_int_append
     (params (hb i64) (val u64) (prefix_bits u64) (mask u32))
@@ -2183,83 +2390,26 @@
         (drop cp2)
         (return (add p1b n)))))
 
-  (fn hpack_enc_encode
-    (doc "Encode the header list body+spans into one HPACK block. The returned data is a zero-copy view valid until the next encode or free on the same encoder.")
-    (params (h i64) (body string) (spans i64))
-    (ret encode_result)
-    (effects alloc)
-    (let ob (call hp_out_h h))
-    (let hn (shr (vec.len_u32 spans) (const u64 2)))
-    (let bodylen (str.len body))
-    (let need (add (add (shl bodylen (const u64 2)) (mul hn (const u64 40))) (const u64 288)))
-    (if (lt (bytes.len ob) need)
-      (do
-        (let rsv (bytes.reserve ob need))
-        (let sl (bytes.set_len ob need))
-        (drop rsv) (drop sl))
-      (do))
-    (let opos (const u64 0))
-    (let pf (call hget h (const u64 4)))
-    (if (ne pf (const u64 0))
-      (do
-        (let pmin (call hget h (const u64 5)))
-        (let pfin (call hget h (const u64 6)))
-        (if (lt pmin pfin)
-          (do
-            (set opos (call hp_enc_int_append_at ob opos pmin (const u64 5) (const u32 32)))
-            (set opos (call hp_enc_int_append_at ob opos pfin (const u64 5) (const u32 32))))
-          (do (set opos (call hp_enc_int_append_at ob opos pfin (const u64 5) (const u32 32)))))
-        (call hset h (const u64 4) (const u64 0)))
-      (do))
-    (let i (const u64 0))
-    (while (lt i hn)
-      (do
-        (let base (shl i (const u64 2)))
-        (let noff (cast wrap u64 (vec.get_u32_unchecked spans base)))
-        (let nlen (cast wrap u64 (vec.get_u32_unchecked spans (add base (const u64 1)))))
-        (let voff (cast wrap u64 (vec.get_u32_unchecked spans (add base (const u64 2)))))
-        (let vlen (cast wrap u64 (vec.get_u32_unchecked spans (add base (const u64 3)))))
-        (let nm (str.slice_unchecked body noff (add noff nlen)))
-        (let vl (str.slice_unchecked body voff (add voff vlen)))
-        (let hnm (call hp_str_hash nm))
-        (let hvl (call hp_str_hash vl))
-        (let sidx (call static_exact_lookup nm vl hnm hvl))
-        (if (ne sidx (const u64 0))
-          (do (set opos (call hp_enc_int_append_at ob opos sidx (const u64 7) (const u32 128))))
-          (do
-            (let dres (call dyn_lookup_both h nm vl hnm))
-            (let didx (band dres (const u64 4294967295)))
-            (if (ne didx (const u64 0))
-              (do (set opos (call hp_enc_int_append_at ob opos didx (const u64 7) (const u32 128))))
-              (do
-                (let sname (call static_name_lookup nm hnm))
-                (let dname (shr dres (const u64 32)))
-                (let name_idx (if (ne sname (const u64 0)) sname dname))
-                (let limit (call dyn_limit h))
-                (let esize (add (add nlen vlen) (const u64 32)))
-                (let can_index (le esize limit))
-                (if can_index
-                  (do (set opos (call hp_enc_int_append_at ob opos name_idx (const u64 6) (const u32 64))))
-                  (do (set opos (call hp_enc_int_append_at ob opos name_idx (const u64 4) (const u32 0)))))
-                (if (eq name_idx (const u64 0))
-                  (do (set opos (call hp_enc_string_append_at h ob opos nm))) (do))
-                (set opos (call hp_enc_string_append_at h ob opos vl))
-                (if can_index
-                  (do (call dyn_append_entry_parts h body noff nlen voff vlen hnm)) (do))))))
-        (set i (add i (const u64 1)))))
-    (let data (bytes.slice_to_string_unchecked ob (const u64 0) opos))
-    (return (make encode_result
-              (field ok (const bool true))
-              (field data data)
-              (field err (call hp_err_none)))))
-
   (fn hpack_enc_encode_flags
     (doc "Encode headers like hpack_enc_encode with per-header flags: bit 0 never-indexed (sensitive), bit 1 without-indexing; flags is an optional u32 vec handle (0 = all default).")
     (params (h i64) (body string) (spans i64) (flags i64))
     (ret encode_result)
     (effects alloc)
-    (let ob (call hp_out_h h))
     (let hn (shr (vec.len_u32 spans) (const u64 2)))
+    (let hit (call enc_cache_lookup h body spans flags hn))
+    (if (ge hit (const i64 0))
+      (do
+        (let mv (call hp_meta_h h))
+        (let eko (call hp_mv_get_handle mv (const u64 88)))
+        (let olen (cast wrap u64 hit))
+        (let datah (bytes.slice_to_string_unchecked eko (const u64 0) olen))
+        (return (make encode_result
+                  (field ok (const bool true))
+                  (field data datah)
+                  (field err (call hp_err_none)))))
+      (do))
+    (let gen0 (call enc_gen h))
+    (let ob (call hp_out_h h))
     (let bodylen (str.len body))
     (let need (add (add (shl bodylen (const u64 2)) (mul hn (const u64 40))) (const u64 288)))
     (if (lt (bytes.len ob) need)
@@ -2270,6 +2420,7 @@
       (do))
     (let opos (const u64 0))
     (let pf (call hget h (const u64 4)))
+    (let had_pf (ne pf (const u64 0)))
     (if (ne pf (const u64 0))
       (do
         (let pmin (call hget h (const u64 5)))
@@ -2279,7 +2430,8 @@
             (set opos (call hp_enc_int_append_at ob opos pmin (const u64 5) (const u32 32)))
             (set opos (call hp_enc_int_append_at ob opos pfin (const u64 5) (const u32 32))))
           (do (set opos (call hp_enc_int_append_at ob opos pfin (const u64 5) (const u32 32)))))
-        (call hset h (const u64 4) (const u64 0)))
+        (call hset h (const u64 4) (const u64 0))
+        (call enc_bump_gen h))
       (do))
     (let flen (if (gt flags (const i64 0)) (vec.len_u32 flags) (const u64 0)))
     (let i (const u64 0))
@@ -2337,9 +2489,20 @@
                     (if can_index
                       (do (call dyn_append_entry_parts h body noff nlen voff vlen hnm)) (do))))))))
         (set i (add i (const u64 1)))))
+    (if (not had_pf)
+      (do (call enc_cache_save h body spans flags hn opos gen0))
+      (do))
     (let data (bytes.slice_to_string_unchecked ob (const u64 0) opos))
     (return (make encode_result
               (field ok (const bool true))
               (field data data)
               (field err (call hp_err_none)))))
+  (fn hpack_enc_encode
+    (doc "Encode the header list body+spans into one HPACK block. The returned data is a zero-copy view valid until the next encode or free on the same encoder.")
+    (params (h i64) (body string) (spans i64))
+    (ret encode_result)
+    (effects alloc)
+    (return (call hpack_enc_encode_flags h body spans (const i64 0))))
+
+
 )

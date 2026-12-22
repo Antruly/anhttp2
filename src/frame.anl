@@ -615,6 +615,20 @@
     (if ok (do (return (const u64 0))) (do))
     (return (call err_internal)))
 
+  (fn frame_write_headers_plain
+    (doc "Append a HEADERS frame without padding/priority (caller already split to max_frame_size).")
+    (params (b i64) (stream u64) (end_stream bool) (end_headers bool) (fragment string))
+    (ret u64)
+    (effects alloc)
+    (let n (str.len fragment))
+    (let flags (if end_stream (call flag_end_stream) (const u64 0)))
+    (if end_headers (do (set flags (bor flags (call flag_end_headers)))) (do))
+    (if (not (call frame_write_header b n (call ft_headers) flags stream))
+      (do (return (call err_internal))) (do))
+    (if (not (bytes.append_str b fragment))
+      (do (return (call err_internal))) (do))
+    (return (const u64 0)))
+
   (fn frame_write_headers
     (doc "Append a HEADERS frame to b; returns 0 or an HTTP/2 error code.")
     (params (b i64) (stream u64) (end_stream bool) (end_headers bool)
@@ -678,6 +692,32 @@
     (if ok (do (return (const u64 0))) (do))
     (return (call err_internal)))
 
+  (fn frame_write_4byte_body
+    (inline)
+    (params (b i64) (ftype u64) (stream u64) (val u64))
+    (ret bool)
+    (effects alloc)
+    (if (not (bytes.append_str b "0000000000000"))
+      (do (return (const bool false))) (do))
+    (let base (sub (bytes.len b) (const u64 13)))
+    (let str_hi (bor (shl (band (shr stream (const u64 24)) (const u64 255)) (const u64 40))
+                  (shl (band (shr stream (const u64 16)) (const u64 255)) (const u64 48))))
+    (let str_hi2 (bor str_hi
+                   (shl (band (shr stream (const u64 8)) (const u64 255)) (const u64 56))))
+    (let w (bor (bor (shl (const u64 4) (const u64 16)) (shl ftype (const u64 24))) str_hi2))
+    (let addr (bytes.data_addr b))
+    (let p64 (unsafe (ptr.from_u64 u64 (add addr base))))
+    (unsafe (ptr.store p64 w))
+    (let p8 (unsafe (ptr.from_u64 u8 (add addr (add base (const u64 8))))))
+    (unsafe (ptr.store p8 (cast wrap u8 (band stream (const u64 255)))))
+    (let sw (bor (shl (band val (const u64 255)) (const u64 24))
+              (bor (shl (band (shr val (const u64 8)) (const u64 255)) (const u64 16))
+                (bor (shl (band (shr val (const u64 16)) (const u64 255)) (const u64 8))
+                     (band (shr val (const u64 24)) (const u64 255))))))
+    (let p32 (unsafe (ptr.from_u64 u32 (add addr (add base (const u64 9))))))
+    (unsafe (ptr.store p32 (cast wrap u32 sw)))
+    (return (const bool true)))
+
   (fn frame_write_rst
     (params (b i64) (stream u64) (code u64))
     (ret u64)
@@ -685,12 +725,8 @@
     (if (or (or (eq stream (const u64 0)) (gt stream (call max_window_size)))
             (gt code (const u64 4294967295)))
       (do (return (call err_protocol))) (do))
-    (let ok (call frame_write_header b (const u64 4) (call ft_rst_stream) (const u64 0) stream))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr code (const u64 24)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr code (const u64 16)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr code (const u64 8)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band code (const u64 255))))))
-    (if ok (do (return (const u64 0))) (do))
+    (if (call frame_write_4byte_body b (call ft_rst_stream) stream code)
+      (do (return (const u64 0))) (do))
     (return (call err_internal)))
 
   (fn frame_write_settings
@@ -789,12 +825,8 @@
     (if (or (or (gt stream (call max_window_size)) (eq increment (const u64 0)))
             (gt increment (call max_window_size)))
       (do (return (call err_protocol))) (do))
-    (let ok (call frame_write_header b (const u64 4) (call ft_window_update) (const u64 0) stream))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr increment (const u64 24)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr increment (const u64 16)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band (shr increment (const u64 8)) (const u64 255))))))
-    (set ok (and ok (bytes.append_u8 b (cast wrap u32 (band increment (const u64 255))))))
-    (if ok (do (return (const u64 0))) (do))
+    (if (call frame_write_4byte_body b (call ft_window_update) stream increment)
+      (do (return (const u64 0))) (do))
     (return (call err_internal)))
 
   (fn frame_write_continuation
