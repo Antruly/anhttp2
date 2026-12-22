@@ -13,10 +13,9 @@ capi_c_feature_smoke: 18 checks PASS
 cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_leak_test.c \
 	-Lbuild -lanhttp2 -Wl,-rpath,'$ORIGIN' -o build/capi_leak_test
 ./build/capi_leak_test
-leak blen=0 iters=1000 base=2100 mid=2100 growth_kb=0 after=2100
-leak blen=1024 iters=1000 base=2108 mid=2108 growth_kb=0 after=2104
-leak blen=16384 iters=1000 base=2156 mid=2156 growth_kb=0 after=2120
-leak blen=1 iters=100000 base=2120 mid=2120 growth_kb=0 after=2120
+leak blen=0 iters=1000 base=2064 mid=2064 growth_kb=0 after=2064
+leak blen=1024 iters=1000 base=2136 mid=2136 growth_kb=0 after=2132
+leak blen=16384 iters=1000 base=2184 mid=2184 growth_kb=0 after=2148
+leak blen=1 iters=100000 base=2148 mid=2148 growth_kb=0 after=2148
 capi_leak_test: PASS
 capi_c_smoke: 89 checks PASS
-rc=0

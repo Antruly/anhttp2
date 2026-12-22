@@ -259,6 +259,5 @@ HPACK: Header Compression for HTTP/2
     6.3. Dynamic Table Size Update
         1: Sends a dynamic table size update larger than the value of SETTINGS_HEADER_TABLE_SIZE      ✔ 1: Sends a dynamic table size update larger than the value of SETTINGS_HEADER_TABLE_SIZE
 
-Finished in 0.7378 seconds
+Finished in 0.8619 seconds
 146 tests, 146 passed, 0 skipped, 0 failed
-rc=0

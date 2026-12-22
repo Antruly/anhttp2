@@ -16,4 +16,3 @@ encode roundtrip: cases=600 nghttp2=600 hidi=600
 summary: frame 2464/2464 match (16 whitelisted, 0 unexpected), hpack nghttp2 1717/1717 hidi 1714/1717, encode 600/600
 split_test: 9 corpus cases, 744 split feeds identical
 fuzz_test: 301 conn streams split-equal, 1500 random hpack blocks, 600 huffman roundtrips, 800 random huffman decoded
-rc=0
