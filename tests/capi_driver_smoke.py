@@ -569,6 +569,111 @@ def test_request_response_multistream(c):
     c.conn_free(srv)
 
 
+def test_cached_header_and_block_invalidation(c):
+    """Header/block caches must notice in-place input mutation and reuse
+    identical blocks across streams in a single feed without losing spans."""
+    cli, srv = c.pair()
+    arr, refs = c.headers([
+        (b":method", b"GET"), (b":scheme", b"http"),
+        (b":path", b"/a"), (b":authority", b"example.com")])
+    sid1 = c_sz(0)
+    check(c.conn_submit_request(cli, arr, 4, True, ctypes.byref(sid1)) == OK,
+          "cache test submit 1")
+    w1 = c.poll_all(cli)
+    # Mutate the caller's value bytes in place with the same length; the
+    # validated-header and encoded-block caches must detect the change.
+    ctypes.memmove(refs[2][1], b"/x", 2)
+    sid2 = c_sz(0)
+    check(c.conn_submit_request(cli, arr, 4, True, ctypes.byref(sid2)) == OK,
+          "cache test submit 2")
+    w2 = c.poll_all(cli)
+    rc, _, ec, _, ev1 = c.feed_events(srv, w1)
+    check(rc == 0 and ec == 0 and ev1[0]["headers"][2] == (b":path", b"/a"),
+          "cache test path a")
+    rc, _, ec, _, ev2 = c.feed_events(srv, w2)
+    check(rc == 0 and ec == 0 and ev2[0]["headers"][2] == (b":path", b"/x"),
+          "cache test in-place mutation path x")
+    # Three identical requests in one drain/feed exercise repeated-block
+    # reuse on the receiver within a single feed.
+    sids = []
+    for _ in range(3):
+        sid = c_sz(0)
+        check(c.conn_submit_request(cli, arr, 4, True, ctypes.byref(sid)) == OK,
+              "cache test repeat submit")
+        sids.append(sid.value)
+    w3 = c.poll_all(cli)
+    rc, _, ec, _, ev3 = c.feed_events(srv, w3)
+    check(rc == 0 and ec == 0 and [e["stream"] for e in ev3] == sids,
+          "cache test repeated streams")
+    check(all(e["headers"][2] == (b":path", b"/x") for e in ev3),
+          "cache test repeated headers accessors")
+    # A later different block must still decode and replace the memo.
+    ctypes.memmove(refs[2][1], b"/y", 2)
+    sid6 = c_sz(0)
+    check(c.conn_submit_request(cli, arr, 4, True, ctypes.byref(sid6)) == OK,
+          "cache test submit y")
+    w4 = c.poll_all(cli)
+    rc, _, ec, _, ev4 = c.feed_events(srv, w4)
+    check(rc == 0 and ec == 0 and ev4[0]["headers"][2] == (b":path", b"/y"),
+          "cache test memo invalidation")
+    # Different length/values through the same header array must not reuse.
+    arr2, refs2 = c.headers([
+        (b":method", b"POST"), (b":scheme", b"http"),
+        (b":path", b"/longer/path"), (b":authority", b"example.com")])
+    sid7 = c_sz(0)
+    check(c.conn_submit_request(cli, arr2, 4, True, ctypes.byref(sid7)) == OK,
+          "cache test submit post")
+    w5 = c.poll_all(cli)
+    rc, _, ec, _, ev5 = c.feed_events(srv, w5)
+    check(rc == 0 and ec == 0 and ev5[0]["headers"][0] == (b":method", b"POST") and
+          ev5[0]["headers"][2] == (b":path", b"/longer/path"),
+          "cache test changed header list")
+    c.conn_free(cli)
+    c.conn_free(srv)
+
+
+def test_negative_window_blocks_pending(c):
+    """A stream send window driven negative by peer SETTINGS must block
+    queued DATA until a WINDOW_UPDATE credits it again."""
+    cli, srv = c.pair(client_iw=4)
+    req, _ = c.headers([
+        (b":method", b"GET"), (b":scheme", b"http"),
+        (b":path", b"/"), (b":authority", b"example.com")])
+    sid = c_sz(0)
+    check(c.conn_submit_request(cli, req, 4, True, ctypes.byref(sid)) == OK,
+          "negative window request")
+    rc, _, _, _, _ = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0, "negative window request feed")
+    st, _ = c.headers([(b":status", b"200")])
+    check(c.conn_submit_response(srv, sid.value, st, 1, False) == OK,
+          "negative window response headers")
+    check(c.submit_data(srv, sid.value, b"ab", False) == 2,
+          "negative window first data")
+    c.poll_all(srv)
+    # Lower peer INITIAL_WINDOW_SIZE by 3: stream send window 2 -> -1.
+    sett = (Setting * 1)()
+    sett[0].id = 4
+    sett[0].value = 1
+    check(c.conn_submit_settings(cli, sett, 1) == OK,
+          "negative window lower setting")
+    rc, _, _, _, _ = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0, "negative window setting feed")
+    c.poll_all(srv)  # drain the automatic SETTINGS ACK
+    check(c.submit_data(srv, sid.value, b"cd", False) == 2,
+          "negative window pending data accepted")
+    check(c.poll_all(srv) == b"", "negative window blocks pending DATA")
+    # Credit 10 bytes with WINDOW_UPDATE on the stream.
+    check(c.conn_submit_window_update(cli, sid.value, 10) == OK,
+          "negative window credit")
+    rc, _, _, _, _ = c.feed_events(srv, c.poll_all(cli))
+    check(rc == 0, "negative window credit feed")
+    fr = c.parse_frames(c.poll_all(srv))
+    check(len(fr) == 1 and fr[0][0] == 0 and fr[0][3] == b"cd",
+          "negative window pending DATA emitted after credit")
+    c.conn_free(cli)
+    c.conn_free(srv)
+
+
 def test_continuation_and_split(c):
     big = b"v" * 20000
     cli, srv = c.pair()
@@ -1185,6 +1290,8 @@ def main():
     c = DriverCapi(LIB)
     test_handshake_settings(c)
     test_request_response_multistream(c)
+    test_cached_header_and_block_invalidation(c)
+    test_negative_window_blocks_pending(c)
     test_continuation_and_split(c)
     test_sensitive_flags(c)
     test_flow_control(c)
