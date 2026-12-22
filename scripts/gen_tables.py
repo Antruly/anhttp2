@@ -56,9 +56,14 @@ def parse_static():
 
 def hp_hash(data: bytes) -> int:
     n = len(data)
-    b0 = data[0] if n > 0 else 0
-    bl = data[n - 1] if n > 0 else 0
-    x = (n * 2654435761 + b0 * 16777619 + bl * 374761393) & 0xFFFFFFFF
+    if n == 0:
+        return 0
+    b0 = data[0]
+    bl = data[n - 1]
+    bp = data[n - 2] if n >= 2 else 0
+    bm = data[n >> 1]
+    x = (n * 2654435761 + b0 * 16777619 + bl * 374761393
+         + bp * 668265263 + bm * 2246822519) & 0xFFFFFFFF
     return (x ^ (x >> 13)) & 0xFFFFFFFF
 
 
