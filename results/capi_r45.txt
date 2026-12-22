@@ -3,15 +3,15 @@ C ABI parse/decode/encode calls copy input/heap handles and copy headers into ca
 
 | workload | C ABI ns/op | C ABI Ir/op | direct anhttp2 ns/op | C ABI/direct |
 | --- | ---: | ---: | ---: | ---: |
-| hpack_decode_browser_full | 4649.6 | 36136 | 2206.7 | 2.11x |
-| hpack_decode_browser_reuse | 4529.6 | 33070 | 2206.7 | 2.05x |
-| hpack_decode_100_full | 26824.4 | 198733 | 14678.9 | 1.83x |
-| hpack_decode_100_reuse | 25217.5 | 195553 | 14678.9 | 1.72x |
-| hpack_encode_browser | 657.3 | 25510 | 263.6 | 2.49x |
-| hpack_encode_100 | 14498.6 | 176496 | 10030.5 | 1.45x |
-| frame_parse_small | 65.9 | 710 | 5.8 | 11.35x |
-| frame_build_small | 64.6 | 850 | - | - |
-| data_16k_parse | 635.7 | 5323 | - | - |
-| data_16k_parse_copy | 1606.5 | 22611 | - | - |
+| hpack_decode_browser_full | 3151.3 | 35524 | 1772.1 | 1.78x |
+| hpack_decode_browser_reuse | 2993.1 | 32455 | 1772.1 | 1.69x |
+| hpack_decode_100_full | 18927.9 | 195212 | 10626.6 | 1.78x |
+| hpack_decode_100_reuse | 18663.5 | 192029 | 10626.6 | 1.76x |
+| hpack_encode_browser | 145.6 | 30956 | 73.7 | 1.98x |
+| hpack_encode_100 | 10192.7 | 184301 | 7832.4 | 1.30x |
+| frame_parse_small | 42.5 | 681 | 4.6 | 9.25x |
+| frame_build_small | 43.9 | 824 | - | - |
+| data_16k_parse | 280.8 | 5293 | - | - |
+| data_16k_parse_copy | 456.4 | 22581 | - | - |
 
 Ir: Callgrind Ir per operation, collected only inside the measured helper (includes C ABI input copy, handle alloc/free and header/payload copy accessors).

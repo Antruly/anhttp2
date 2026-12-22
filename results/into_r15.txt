@@ -1,0 +1,3 @@
+huffman_decode_into (reusable caller bytes buffer, same bundle):
+  median 6014.6 ns/op, min 5796.3 ns/op (15 samples)
+  peak RSS 2336 KB

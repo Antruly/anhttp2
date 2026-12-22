@@ -1,7 +1,7 @@
 workload,anhttp2_median_ns,anhttp2_min_ns,nghttp2_median_ns,nghttp2_min_ns,nghttp2_over_anhttp2
-flow_request_response,682.78,645.23,1024.2,976.09,1.5
-flow_request_response_1k,844.71,810.04,1305.58,1255.46,1.546
-flow_small_window,3057.34,2883.41,4440.08,4238.79,1.452
-flow_large_stream,4795.74,4569.23,2146.54,2085.06,0.448
-flow_push_promise,1353.55,1292.15,2027.67,1930.12,1.498
-flow_close_rst,430.72,413.41,224.61,208.91,0.521
+flow_request_response,234.8,223.3,767.85,736.8,3.27
+flow_request_response_1k,339.01,326.94,976.28,943.35,2.88
+flow_small_window,1423.9,1359.38,3246.6,3167.58,2.28
+flow_large_stream,3279.1,3161.82,1616.45,1565.37,0.493
+flow_push_promise,580.74,562.65,1490.78,1452.68,2.567
+flow_close_rst,150.39,145.01,172.7,160.6,1.148

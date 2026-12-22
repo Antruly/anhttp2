@@ -676,10 +676,36 @@ local settings is unchanged.
 - **Reuse and C ABI overhead.** `anhttp2_conn_feed` reuses one connection-owned
   input buffer (and a connection-owned leftover bytes buffer for split frames);
   header submission and HPACK encoder encode reuse scratch bytes/vec buffers;
-  frame parse embeds its input and carrier in one bytes allocation and uses
-  unchecked carrier stores; HPACK decode embeds the decoded header body in the
-  result handle and transfers the span vector without copying. The C API
-  microbenchmark results are in [BENCHMARKS.md](BENCHMARKS.md).
+  frame parse embeds its input and carrier in one bytes allocation and writes
+  the carrier fields through one raw base pointer; carrier handles use
+  unchecked loads/stores after handle validation; HPACK decode embeds the
+  decoded header body in the result handle and transfers the span vector
+  without copying. The C API microbenchmark results are in
+  [BENCHMARKS.md](BENCHMARKS.md).
+- **Header/block caches (observable behavior unchanged).** Header submission
+  caches the last validated raw header list keyed by exact name/value bytes,
+  per-header flags and the split-cookie option, comparing caller records
+  through raw pointers without per-header string views. Connections and C ABI
+  encoder wrappers also cache the last encoded block keyed by that header list
+  and the HPACK encoder's dynamic-table generation; any table mutation, size
+  update emission, huffman toggle or input change misses/invalidates. The
+  split-cookie path bypasses the cache, and encode errors never cache. A
+  connection decoder memoizes its last decoded wire header block (up to 256
+  bytes, exact wire bytes plus semantics flags, decoder generation and header
+  list limit) and reuses the decoded spans/validation results across repeated
+  blocks, including multiple blocks in one feed; changing a block, table
+  generation or limit invalidates it. Cache hits return the same encoded bytes
+  and decoded headers as an uncached call; regression tests mutate header
+  bytes in place with equal length, reuse identical blocks across streams in
+  one feed, and force invalidation with a different block.
+- **Driver fast paths.** Pending entries track an active count and window
+  epoch so no-op poll/feed flushes and purges return immediately; blocked DATA
+  uses signed stream send windows (negative windows block until WINDOW_UPDATE/
+  SETTINGS credit them). Single-entry pending flush avoids scheduler scans;
+  control/HEADERS/PUSH_PROMISE/RST_STREAM/WINDOW_UPDATE frames have compact
+  raw writers; event and stream record appends write raw words; the stream
+  count is cached in connection state. Public semantics and wire bytes are
+  unchanged.
 
 ## Thread safety and integration notes (libuvcpp / HttpArena)
 

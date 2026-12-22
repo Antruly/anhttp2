@@ -243,14 +243,27 @@ The previously reported `HPACK 5.2.1` Huffman padding >7-bit failure is fixed
 and covered by `tests/logic_test.anl` (`huff-decode ff`, `1c64ff` and HPACK
 block `0081ff00` must fail with `hp_err_huffman`).
 
+Round-9 performance work kept the functional output unchanged: the internal
+HPACK dynamic-table name hash was strengthened (the generated static lookup
+slot tables were rebuilt consistently; wire bytes are unchanged), Huffman
+decode uses the same split 14-bit table with a branchless two-symbol store
+(padding/validation unchanged), and the C ABI/connection caches replay only
+exact matches (wire block or raw header bytes + flags + option + encoder/
+decoder generation + list limit). A regression in pending-DATA flushing with
+negative peer `SETTINGS_INITIAL_WINDOW_SIZE` was caught by h2spec 6.9.2 and
+fixed by retaining signed stream-window comparison; a ctypes regression test
+now checks that pending DATA stays blocked while the window is negative and is
+emitted after a WINDOW_UPDATE. h2spec 2.6.0 h2c remains 146/146 and the full
+differential/fuzz suites report 0 unexpected differences.
+
 ## Repository validation summary
 
 - `build/logic_test`: RFC 7541 Appendix C encode/decode, frame round trips,
   HTTP semantics, connection events/errors/split behaviour.
 - `tests/rfc_test.py`: byte-exact RFC vectors and Huffman decode/encode.
 - `tests/diff_test.py`: frame vs verilith-h2 (2464), frame vs hidi (467 header +
-  406 validation), HPACK vs nghttp2 (1717) and hidi (1717), encoder round-trip
-  (600).
+  406 validation), HPACK vs nghttp2 (1717) and hidi (1714; 3 known malformed
+  Huffman leniency differences), encoder round-trip (600).
 - `tests/split_test.py`: 9 connection corpus inputs across every single split
   boundary plus byte-by-byte feeding (744 split feeds).
 - `tests/fuzz_test.py`: 301 random connection streams split-equivalence, 1500
@@ -260,6 +273,10 @@ block `0081ff00` must fail with `hp_err_huffman`).
   GOAWAY drain, SETTINGS timeout, extension frames, RFC 9218 parsing and
   urgency/incremental/fairness scheduling, AUTO_RST_STREAM, opt-in cookie
   splitting, stream close/user_data, borrowed views and batch event reads.
+- `tests/capi_driver_smoke.py` (ctypes, 9,114 checks) / `tests/capi_c_driver_smoke.c`
+  (63 checks): driver flows plus cache invalidation (in-place header mutation,
+  repeated-block reuse, changed block) and negative-window pending-DATA
+  blocking/resume regression.
 - `make capi-leak-test`: 0 KB RSS growth after warmup for 0/1 KiB/16 KiB bodies
   and 100k 1-byte request cycles (previous repro: linear ~312 B/request headers
   only and ~20 KiB/request for 16 KiB bodies; 100k requests 3.6→41.5 MiB).

@@ -1,9 +1,9 @@
 Full-flow benchmark: 45 alternating rounds, iters=2000, pinned_core=0
 | workload | anhttp2 ns/op | nghttp2 ns/op | nghttp2/anhttp2 | ops |
 | --- | ---: | ---: | ---: | ---: |
-| flow_request_response | 682.8 | 1024.2 | 1.50x | 2000 |
-| flow_request_response_1k | 844.7 | 1305.6 | 1.55x | 1000 |
-| flow_small_window | 3057.3 | 4440.1 | 1.45x | 2000 |
-| flow_large_stream | 4795.7 | 2146.5 | 0.45x | 250 |
-| flow_push_promise | 1353.5 | 2027.7 | 1.50x | 2000 |
-| flow_close_rst | 430.7 | 224.6 | 0.52x | 2000 |
+| flow_request_response | 234.8 | 767.8 | 3.27x | 2000 |
+| flow_request_response_1k | 339.0 | 976.3 | 2.88x | 1000 |
+| flow_small_window | 1423.9 | 3246.6 | 2.28x | 2000 |
+| flow_large_stream | 3279.1 | 1616.5 | 0.49x | 250 |
+| flow_push_promise | 580.7 | 1490.8 | 2.57x | 2000 |
+| flow_close_rst | 150.4 | 172.7 | 1.15x | 2000 |

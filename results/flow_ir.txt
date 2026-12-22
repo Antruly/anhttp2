@@ -1,0 +1,7 @@
+workload anhttp2_Ir_per_op nghttp2_Ir_per_op (callgrind toggle run_an/run_ng, iters=800)
+flow_request_response 3959 9021
+flow_request_response_1k 5674 11561
+flow_small_window 20448 36358
+flow_large_stream 52748 48243
+flow_push_promise 9000 17582
+flow_close_rst 2755 2281

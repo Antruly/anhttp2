@@ -1,0 +1,3 @@
+memcpy_32k_ns 965.9
+memcpy_2x16k_ns 939.3
+memcpy_3x32k_ns 894.7

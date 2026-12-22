@@ -1,7 +1,19 @@
 logic_test: ok
 rfc_test: C.1-C.4 decode vectors, C.5/C.6 update/continuation, exact encode ok
-frame diff: skipped (verilith oracle missing)
-hpack diff: skipped (oracles missing)
-summary: frame 0/0 match (0 whitelisted, 0 unexpected), hpack nghttp2 0/0 hidi 0/0, encode 0/0
+frame diff (verilith): cases=2464 match=2448 whitelisted=16 mismatches=0
+frame diff (hidi): header cases=467 match=467, rst/ping/goaway/window validation cases=406 match=406, mismatches=0
+hpack diff: cases=1717 vs nghttp2 match=1717 vs hidi match=1714
+  hidi diff case 956 ['6607ad91aa7b87407724'] 
+   ours: ['ERR 0'] 
+   hidi: ['B 0 1 686f7374,ad91aa7b874077', 'Z 0', 'OK']
+  hidi diff case 1297 ['a92384'] 
+   ours: ['ERR 0'] 
+   hidi: ['B 0 2 69662d6e6f6e652d6d61746368, 3a70617468,2f', 'Z 0', 'OK']
+  hidi diff case 1385 ['4086f2b12d424f4f821001618264027782100146023430347703343034400274658cf1e3c2e5f23a6ba0ab90f4ff5301615c012f82'] 
+   ours: ['ERR 0'] 
+   hidi: ['B 0 9 782d637573746f6d,323030 64617465,333032 7365742d636f6f6b6965,323030 3a736368656d65,3430 7365742d636f6f6b6965,343034 7465,7777772e6578616d706c652e636f6d 616363657074,61 636f6e74656e742d6c656e677468,2f 3a6d6574686f64,474554', 'Z 0', 'OK']
+encode roundtrip: cases=600 nghttp2=600 hidi=600
+summary: frame 2464/2464 match (16 whitelisted, 0 unexpected), hpack nghttp2 1717/1717 hidi 1714/1717, encode 600/600
 split_test: 9 corpus cases, 744 split feeds identical
 fuzz_test: 301 conn streams split-equal, 1500 random hpack blocks, 600 huffman roundtrips, 800 random huffman decoded
+rc=0

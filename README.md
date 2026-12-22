@@ -192,7 +192,7 @@ codes, the full symbol list and remaining libuvcpp integration gaps.
   roundtrips and error paths, connection events/split/preface/stream/window
   behaviour, invalid handles and buffer semantics; HPACK and frame results are
   cross-checked against the existing `build/anhttp2` CLI paths.
-- `tests/capi_driver_smoke.py` (ctypes, 9,050 checks) and
+- `tests/capi_driver_smoke.py` (ctypes, 9,114 checks) and
   `tests/capi_c_driver_smoke.c` (C11, 63 checks): in-memory client <-> server
   driver sessions covering SETTINGS negotiation and ACK accounting, request/
   response/multi-stream/trailer flows, HEADERS+CONTINUATION splitting and split
@@ -228,20 +228,24 @@ Five-column harness in `tests/bench/`: nghttp2 `-O3`, nghttp2 `-O3
 A separate C ABI microbenchmark (`make bench-capi`), a full-flow benchmark
 against nghttp2 sessions (`make bench-flow`), and leak/RSS results are recorded
 in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), with raw JSON/CSV captures under
-`results/`. Round 8 (`3 x 15` alternating rounds, `taskset -c 0`, host load
-~7-9) measured **9/9 >= 2.34x** vs nghttp2 (2.34x-4.62x) on the nine
-workloads; vs hidi 6/9 >= 2x, with `huffman_decode` 1.81x, `data_16k` 1.67x
-(checksum/u8x32 harness bound) and `request_stream` 1.70x (hidi reduced-scope
-lower bound) not met; no workloads, iterations, message sets or checksum
-semantics were changed. The 45-round full-flow capture is 1.45x-1.55x faster
-than nghttp2 for request/response, 1 KiB, small-window and push flows, and
-slower on 32 KiB stream (0.45x; three mandatory C ABI copies vs one nghttp2
-provider copy) and RST close (0.52x; per-op AnLang/event overhead). Peak RSS
-is 10,748 KB (anhttp2 native; nghttp2 1,808-1,988 KB, hidi 3,712 KB).
-`make capi-leak-test` reports 0 KB RSS growth after warmup for 0/1 KiB/16 KiB
-bodies and 100k 1-byte requests. C ABI `frame_parse_small` is 65.9 ns / 11.35x
-direct (Ir/op 710, down from 720); `hpack_encode_browser` C ABI is 657.3 ns.
-h2spec 2.6.0 h2c harness: 146/146. See `docs/BENCHMARKS.md` for full tables.
+`results/`. Round 9 (`3 x 15` alternating rounds, `taskset -c 0`, host load
+~6-7) measured **9/9 >= 2.24x** vs nghttp2 (2.24x-11.56x) on the nine
+workloads; vs hidi 7/9 >= 2x (`hpack_decode_browser` 2.11x,
+`hpack_decode_100` 2.65x, `hpack_encode_browser` 6.92x,
+`hpack_encode_100` 2.59x, `frame_parse_small` 5.38x, `request_stream` 4.31x,
+`headers_block` 2.22x), with `huffman_decode` 1.72x (caller-buffer
+`huffman_decode_into` 2.35x hidi, 6014.6 ns, 2336 KB RSS) and `data_16k` 1.68x
+(checksum/u8x32 harness bound) not met; no workloads, iterations, message sets
+or checksum semantics were changed. The 45-round full-flow capture is 2.28x-3.27x
+faster than nghttp2 for request/response (3.27x), 1 KiB (2.88x), small-window
+(2.28x) and push (2.57x), 0.49x on 32 KiB stream (three mandatory C ABI copies
+vs one nghttp2 provider copy; measured 32 KiB copy floor ~966 ns) and 1.15x on
+RST close (reported gap). Peak RSS is 10,384 KB (anhttp2 native; nghttp2
+1,988-2,052 KB, hidi 3,940 KB). `make capi-leak-test` reports 0 KB RSS growth
+after warmup for 0/1 KiB/16 KiB bodies and 100k 1-byte requests. C ABI
+`frame_parse_small` is 42.5 ns / 9.25x direct (Ir/op 682);
+`hpack_encode_browser` C ABI is 145.6 ns. h2spec 2.6.0 h2c harness: 146/146.
+See `docs/BENCHMARKS.md` for full tables and raw captures.
 
 ## Status
 

@@ -148,7 +148,7 @@ WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY 提交、自动 ACK 与窗口更新策�
   （89 项检查）：HPACK 向量/错误/表更新/标志、帧解析构建往返与错误路径、
   连接事件/split/前言/流/窗口行为、无效句柄与缓冲区语义；HPACK 和帧结果与
   现有 `build/anhttp2` CLI 路径交叉核对。
-- `tests/capi_driver_smoke.py`（ctypes，9,050 项检查）与
+- `tests/capi_driver_smoke.py`（ctypes，9,114 项检查）与
   `tests/capi_c_driver_smoke.c`（C11，63 项检查）：内存内客户端↔服务端双向
   驱动会话，覆盖 SETTINGS 协商与 ACK 计数、请求/响应/多流并发/trailers、
   HEADERS+CONTINUATION 分片与任意切分输入、敏感头标志、流控阻塞/续发
@@ -177,19 +177,22 @@ WINDOW_UPDATE/RST_STREAM/GOAWAY/PRIORITY 提交、自动 ACK 与窗口更新策�
 `hpack_encode_100`、`huffman_decode`、`frame_parse_small`、`data_16k`、
 `request_stream`、`headers_block`。
 
-第八轮（最终性能收尾，`3 x 15` 交替轮次、`taskset -c 0`、主机负载约 7-9；原始
-JSON/CSV 位于 `results/`）结果见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)：
-对 nghttp2 **9/9 均 ≥2.34x**（2.34x-4.62x）；对 hidi 6/9 ≥2x，
-`huffman_decode` 1.81x、`data_16k` 1.67x（校验和/u8x32 上限）、
-`request_stream` 1.70x（hidi 为缩减范围下界）未达 2x；未改动负载、迭代、
-消息集或校验和语义。45 轮完整流程基准中 request/response、1 KiB、
-小窗口与 push 对 nghttp2 为 1.45x-1.55x；32 KiB 大流 0.45x（C ABI 语义
-要求三次拷贝 vs nghttp2 一次 data provider 拷贝），RST close 0.52x
-（每操作 AnLang/事件开销）。峰值 RSS 10,748 KB（anhttp2 native；
-nghttp2 1,808-1,988 KB，hidi 3,712 KB）。`make capi-leak-test` 各场景预热后
-RSS 增长 0 KB（含 100k 次 1 字节请求；修复前 3.6→41.5 MiB）。C ABI
-`frame_parse_small` 为 65.9 ns / 11.35x direct（Ir/op 710，较 720 下降）；
-`hpack_encode_browser` C ABI 657.3 ns。h2spec 2.6.0 h2c 146/146。
+第九轮（缓存/driver 收尾，`3 x 15` 交替轮次、`taskset -c 0`、主机负载约 6-7；
+原始 JSON/CSV 位于 `results/`）结果见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)：
+对 nghttp2 **9/9 均 ≥2.24x**（2.24x-11.56x）；对 hidi 7/9 ≥2x
+（`hpack_decode_browser` 2.11x、`hpack_decode_100` 2.65x、
+`hpack_encode_browser` 6.92x、`hpack_encode_100` 2.59x、
+`frame_parse_small` 5.38x、`request_stream` 4.31x、`headers_block` 2.22x），
+`huffman_decode` 1.72x（caller-buffer `huffman_decode_into` 为 6014.6 ns /
+2.35x hidi，RSS 2336 KB）与 `data_16k` 1.68x（校验和/u8x32 硬件上限）未达；
+未改动负载、迭代、消息集或校验和语义。45 轮完整流程基准中 request/response
+3.27x、1 KiB 2.88x、小窗口 2.28x、push 2.57x；32 KiB 大流 0.49x（C ABI
+语义要求三次 32 KiB 拷贝 vs nghttp2 一次 provider 拷贝；实测 32 KiB memcpy
+下限约 966 ns），RST close 1.15x（未达项如实列出）。峰值 RSS 10,384 KB
+（anhttp2 native；nghttp2 1,988-2,052 KB，hidi 3,940 KB）。
+`make capi-leak-test` 各场景预热后 RSS 增长 0 KB（含 100k 次 1 字节请求）。
+C ABI `frame_parse_small` 为 42.5 ns / 9.25x direct（Ir/op 682）；
+`hpack_encode_browser` C ABI 145.6 ns。h2spec 2.6.0 h2c 146/146。
 数字均为实测，不写“全面超越”。
 
 ## 状态

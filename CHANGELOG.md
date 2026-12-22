@@ -29,6 +29,10 @@ Entries are generated from conventional commit subjects.
 - Opt-in `ANHTTP2_AUTO_RST_STREAM` (bit 4) queues RST_STREAM for received
   stream errors; opt-in `ANHTTP2_OPT_SPLIT_COOKIE` splits send-side cookie
   values at `;` boundaries.
+- Round-9 regression tests: in-place header mutation through validated/encoded
+  caches, repeated receiver block memo reuse within one feed, memo
+  invalidation on changed blocks, and negative-window pending DATA blocking and
+  resume.
 
 ### Changed
 
@@ -42,7 +46,15 @@ Entries are generated from conventional commit subjects.
   the data_16k checksum folds edge lanes with masked SIMD loads.
 - C ABI exports 146 `anhttp2_*` symbols; feature regression tests now cover
   688 ctypes + 18 C checks including scheduling/fairness, auto RST and cookie
-  splitting.
+  splitting; driver smoke is 9,114 checks.
+- Round-9 performance: HPACK encoder output cache keyed by exact header bytes/
+  spans/flags and start generation; C ABI validated-header and encoded-block
+  caches; receiver header-block memo reuse (including repeated blocks in one
+  feed); pending-flush count/epoch fast paths and signed window accounting;
+  compact raw event/stream/frame writes; unchecked carrier reads and one-base
+  raw frame-parse carrier stores; stronger internal HPACK name hash with
+  regenerated static lookup slots; branchless Huffman two-symbol stores.
+  Results and measured hard floors are in `docs/BENCHMARKS.md` (round 9).
 
 - Frame layer: 9-byte header plus DATA, HEADERS, PRIORITY, RST_STREAM,
   SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION and unknown
@@ -101,7 +113,7 @@ Entries are generated from conventional commit subjects.
   replenishment (configurable via `set_auto`), partial-drain
   `poll`/`outgoing_len` byte queue, local receive-window/state/error accessors
   and local/remote stream half-close handling. `make capi-driver-test` runs
-  `tests/capi_driver_smoke.py` (ctypes, 9,050 checks) and
+  `tests/capi_driver_smoke.py` (ctypes, 9,114 checks) and
   `tests/capi_c_driver_smoke.c` (C11, 63 checks); also part of `make capi-test`.
   `docs/C_API.md` documents driver ownership, automatic policy, flow control,
   stream state and remaining gaps; no driver microbenchmark was added (C ABI
